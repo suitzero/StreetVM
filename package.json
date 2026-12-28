@@ -1,1 +1,31 @@
-{"description":"Anytime VM: VALUE / REFINE / COMPOSE — computation as uncertainty reduction","devDependencies":{"@types/node":"^26.6.4","fast-check":"^4.10.2","typescript":"^5.6.0","vitest":"^2.1.0"},"name":"@suitzero/anytime-vm","scripts":{"build":"tsc -p tsconfig.json","test":"vitest run","typecheck":"tsc --noEmit -p tsconfig.json"},"type":"module","version":"0.1.0"}
+{
+  "description": "Anytime VM: VALUE / REFINE / COMPOSE \u2014 computation as uncertainty reduction",
+  "devDependencies": {
+    "@types/node": "^26.6.4",
+    "fast-check": "^4.10.2",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  },
+  "name": "@suitzero/anytime-vm",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "type": "module",
+  "version": "0.2.0",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "SPEC.md"
+  ]
+}
