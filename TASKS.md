@@ -98,6 +98,15 @@ Moved from GFL (`src/vm/`), generalized: tree-addressed grains as a Value
 stall or lie, and a bit-identical final result. GFL now depends on it.
 Design note: docs/distributed-runtime.md.
 
+## Task 10 — Scheduler = Value ✅ (2026-12-28)
+
+Human decision: resolve synchronous REFINE vs asynchronous distribution by
+making the scheduler a Value, not by adding an async REFINE.
+`SchedulerValue`: `refine()` = one scheduling step, quality = level coverage
+(never drops, suspect results kept visible until redone), linear values.
+`run(scheduler, budget)` drives a whole run over `syncPort` workers;
+`drive()` is the event-loop clock. Supervisor is now a face over it.
+
 ---
 
 ## Agent prompt template (for the sprint loop)

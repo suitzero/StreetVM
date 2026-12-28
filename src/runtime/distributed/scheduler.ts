@@ -1,0 +1,613 @@
+/**
+ * Scheduler = Value.
+ *
+ * The distributed runtime is itself a refinable value. `SchedulerValue`
+ * holds one moment of a distributed run:
+ *
+ * - `current()`: what the run knows now — the best result for every grain
+ *   so far, which of them are suspect (delivered by a worker since caught
+ *   lying, being redone), and whether the run is over.
+ * - `quality()`: the level coverage of those results (same measure as
+ *   `GrainTreeValue`). A grain enters once and is only ever replaced, never
+ *   removed, so quality never drops — not even when a liar is caught.
+ * - `refine()`: ONE scheduling step, synchronous and non-blocking: take in
+ *   the messages that have arrived, notice dead workers, restart them,
+ *   hedge stragglers, hand out grains. Cost 1 per step (a step is a tick of
+ *   the scheduler's budget); cost 0 once the run is over.
+ *
+ * Asynchrony lives outside the VM. Workers answer whenever they answer; their
+ * messages wait in a mailbox until the next `refine()`. Something has to call
+ * `refine()` as time passes: `run(value, budget)` does it synchronously (fine
+ * when workers answer synchronously, as in tests), and `drive()` does it on a
+ * timer and on every arriving message (the event loop as the clock). REFINE
+ * stays one synchronous primitive; no fourth primitive is needed.
+ *
+ * Values are immutable snapshots, but the run they describe has real
+ * workers: a `SchedulerValue` is linear. Refine the newest one; refining an
+ * older one throws, because the workers have already moved on.
+ */
+import type { Value } from '../../vm/value.js';
+import type { FromWorker, FaultMode, WorkerPort } from './protocol.js';
+import { GrainTreeValue, allPaths, placementKey, rendezvous, type GrainFn, type Path } from './tree.js';
+
+export interface SchedulerOptions<S, R> {
+  /** The program, sent to every worker. */
+  spec: S;
+  /** Levels of the grain tree; the last level is the exact answer. */
+  levels: number;
+  arity?: number;
+  /** Skip the levels before this one (no anytime). Used to measure what the coarse levels cost. */
+  firstLevel?: number;
+  workers: number;
+  spawn: (id: number) => WorkerPort<S, R>;
+  /**
+   * The program's health clause: does this result look right? Typically
+   * recomputes a few random samples of it and compares exactly. Without it
+   * every result is accepted.
+   */
+  check?: (path: Path, result: R, random: () => number) => boolean;
+  /** Grains sent to one worker before it answers. */
+  window?: number;
+  /** Path digits that decide placement (arity^digits placement keys). */
+  placementDigits?: number;
+  heartbeatMs?: number;
+  deadAfterMs?: number;
+  startupMs?: number;
+  restart?: boolean;
+  restartDelayMs?: number;
+  maxRestarts?: number;
+  hedge?: boolean;
+  hedgeFactor?: number;
+  hedgeMinMs?: number;
+  now?: () => number;
+  random?: () => number;
+}
+
+export type DeathReason = 'silent' | 'failed-check' | 'error' | 'startup';
+
+export interface SchedulerStats {
+  ok: boolean;
+  grains: number;
+  levels: number;
+  /** Milliseconds from start until each level was complete. */
+  levelAt: number[];
+  doneAt: number;
+  /** Scheduling steps taken (refines). */
+  steps: number;
+  /** Grain messages sent, duplicates and retries included. */
+  attempts: number;
+  /** Results that arrived after another copy had already finished. */
+  wasted: number;
+  /** Grains finished on the worker that owns them by placement. */
+  local: number;
+  rejected: number;
+  deaths: { worker: number; reason: DeathReason; at: number; reissued: number; redone: number }[];
+  restarts: number;
+  hedges: number;
+  /** Results that went through `check`. */
+  checks: number;
+  /** Grains finished per worker id. */
+  perWorker: Record<number, number>;
+}
+
+export type SchedulerEvent<R> =
+  | { kind: 'spawn'; worker: number; at: number }
+  | { kind: 'ready'; worker: number; at: number; ms: number }
+  | { kind: 'grain'; path: Path; result: R; worker: number; ms: number; at: number; local: boolean }
+  | { kind: 'level'; level: number; at: number }
+  | { kind: 'rejected'; worker: number; path: Path; at: number }
+  | { kind: 'dead'; worker: number; reason: DeathReason; reissued: number; redone: number; at: number }
+  | { kind: 'hedge'; path: Path; from: number; to: number; at: number }
+  | { kind: 'done'; stats: SchedulerStats; at: number }
+  | { kind: 'stalled'; at: number };
+
+/** What a moment of a run knows. */
+export interface SchedulerView<R> {
+  /** Best result per grain so far, suspect ones included until replaced. */
+  results: ReadonlyMap<Path, R>;
+  /** Grains whose result came from a worker since caught lying; being redone. */
+  suspect: ReadonlySet<Path>;
+  /** Milliseconds since the run started. */
+  at: number;
+  done: boolean;
+  /** Every grain computed and trusted. */
+  ok: boolean;
+}
+
+interface WorkerState<S, R> {
+  id: number;
+  port: WorkerPort<S, R>;
+  state: 'starting' | 'ready' | 'dead';
+  spawnedAt: number;
+  lastSeen: number;
+  inflight: Set<number>;
+}
+
+interface GrainState {
+  path: Path;
+  state: 'blocked' | 'ready' | 'running' | 'done';
+  running: Set<number>;
+  /** Worker whose result was accepted. */
+  by?: number;
+}
+
+type Settings<S, R> = Required<Omit<SchedulerOptions<S, R>, 'check'>> & Pick<SchedulerOptions<S, R>, 'check'>;
+
+/**
+ * The mutable side of a run: workers, mailbox, grain states. Only
+ * `SchedulerValue.refine()` advances it (one `step()`); everything else here
+ * is either IO the outside world does to it (messages arriving, a crash) or
+ * read-only.
+ */
+export class SchedulerCore<S, R> {
+  readonly levels: number;
+  readonly arity: number;
+  readonly o: Settings<S, R>;
+  readonly stats: SchedulerStats;
+  /** Bumped by every step; a value is refinable only at its own version. */
+  version = 0;
+  /** Called when a message arrives, so a driver can refine at once. */
+  wake: (() => void) | null = null;
+  private readonly workers = new Map<number, WorkerState<S, R>>();
+  private readonly grains = new Map<Path, GrainState>();
+  private readonly best = new Map<Path, R>();
+  private readonly suspect = new Set<Path>();
+  private readonly ready: Path[][] = [];
+  private readonly levelLeft: number[] = [];
+  private readonly attempts = new Map<number, { path: Path; worker: number; start: number }>();
+  private readonly turnaround: number[] = [];
+  private readonly listeners: ((event: SchedulerEvent<R>) => void)[] = [];
+  private readonly mailbox: { worker: number; msg: FromWorker<R>; at: number }[] = [];
+  private readonly pendingSpawns: number[] = [];
+  private nextWorker = 0;
+  private nextAttempt = 0;
+  private doneCount = 0;
+  private startedAt = NaN;
+  private finished = false;
+  private stepping = false;
+
+  constructor(options: SchedulerOptions<S, R>) {
+    this.o = {
+      arity: 4, firstLevel: 0, window: 2, placementDigits: 2, heartbeatMs: 50, deadAfterMs: 400, startupMs: 10_000,
+      restart: true, restartDelayMs: 50, maxRestarts: 8, hedge: true, hedgeFactor: 4, hedgeMinMs: 60,
+      now: () => performance.now(), random: Math.random,
+      ...options,
+    } as Settings<S, R>;
+    this.levels = this.o.levels;
+    this.arity = this.o.arity;
+    for (const path of allPaths(this.levels - 1, this.arity)) {
+      if (path.length < this.o.firstLevel) continue;
+      this.grains.set(path, { path, state: 'blocked', running: new Set() });
+      this.levelLeft[path.length] = (this.levelLeft[path.length] ?? 0) + 1;
+    }
+    for (let l = 0; l < this.levels; l++) this.ready.push([]);
+    this.stats = {
+      ok: false, grains: this.grains.size, levels: this.levels, levelAt: [], doneAt: NaN, steps: 0, attempts: 0, wasted: 0,
+      local: 0, rejected: 0, deaths: [], restarts: 0, hedges: 0, checks: 0, perWorker: {},
+    };
+  }
+
+  on(listener: (event: SchedulerEvent<R>) => void): void {
+    this.listeners.push(listener);
+  }
+
+  get done(): boolean {
+    return this.finished;
+  }
+
+  /** Milliseconds since the run started (0 before the first step). */
+  elapsed(): number {
+    return Number.isNaN(this.startedAt) ? 0 : this.o.now() - this.startedAt;
+  }
+
+  view(): SchedulerView<R> {
+    return {
+      results: new Map(this.best), suspect: new Set(this.suspect), at: this.elapsed(),
+      done: this.finished, ok: this.stats.ok,
+    };
+  }
+
+  /** Trusted results only: suspect grains left out. */
+  trusted(): Map<Path, R> {
+    const out = new Map<Path, R>();
+    for (const [path, r] of this.best) if (!this.suspect.has(path)) out.set(path, r);
+    return out;
+  }
+
+  /** Stops the run without finishing: workers are terminated, the value becomes final. */
+  stop(): void {
+    for (const w of this.workers.values()) if (w.state !== 'dead') w.port.terminate();
+    this.finished = true;
+    this.version++;
+  }
+
+  liveWorkers(): number[] {
+    return [...this.workers.values()].filter((w) => w.state !== 'dead').map((w) => w.id);
+  }
+
+  workerStates(): { id: number; state: 'starting' | 'ready' | 'dead'; inflight: number; done: number }[] {
+    return [...this.workers.values()].map((w) => ({
+      id: w.id, state: w.state, inflight: w.inflight.size, done: this.stats.perWorker[w.id] ?? 0,
+    }));
+  }
+
+  inflight(worker: number): number {
+    return this.workers.get(worker)?.inflight.size ?? 0;
+  }
+
+  /** The outside world crashes a worker: it stops, and nobody tells the scheduler. */
+  crash(worker: number): void {
+    this.workers.get(worker)?.port.terminate();
+  }
+
+  /** Fault injection for experiments and demos. */
+  setFault(worker: number, mode: FaultMode, amount: number): void {
+    this.workers.get(worker)?.port.post({ type: 'fault', mode, amount });
+  }
+
+  /**
+   * One scheduling step. Synchronous; never waits. Returns false once the
+   * run is over (nothing more to do).
+   */
+  step(): boolean {
+    if (this.stepping) throw new Error('step() called from inside step()');
+    if (this.finished) return false;
+    this.stepping = true;
+    try {
+      const now = this.o.now();
+      this.stats.steps++;
+      if (Number.isNaN(this.startedAt)) {
+        this.startedAt = now;
+        for (let i = 0; i < this.o.workers; i++) this.spawnWorker();
+        for (const grain of this.grains.values()) if (grain.path.length === this.o.firstLevel) this.makeReady(grain.path);
+      }
+      while (this.pendingSpawns.length && this.pendingSpawns[0] <= now && !this.finished) {
+        this.pendingSpawns.shift();
+        this.spawnWorker();
+      }
+      // Messages first: a worker that answered is not dead.
+      while (this.mailbox.length && !this.finished) {
+        const { worker, msg, at } = this.mailbox.shift()!;
+        this.onMessage(worker, msg, at);
+      }
+      if (!this.finished) {
+        for (const worker of this.workers.values()) {
+          if (worker.state === 'starting' && now - worker.spawnedAt > this.o.startupMs) this.declareDead(worker, 'startup');
+          else if (worker.state === 'ready' && now - worker.lastSeen > this.o.deadAfterMs) this.declareDead(worker, 'silent');
+        }
+      }
+      if (!this.finished && this.o.hedge && this.turnaround.length >= 8) this.hedge(now);
+      this.dispatch();
+      this.version++;
+      return true;
+    } finally {
+      this.stepping = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+
+  private emit(event: SchedulerEvent<R>): void {
+    for (const listener of this.listeners) listener(event);
+  }
+
+  private spawnWorker(): void {
+    const id = this.nextWorker++;
+    const port = this.o.spawn(id);
+    const now = this.o.now();
+    this.workers.set(id, { id, port, state: 'starting', spawnedAt: now, lastSeen: now, inflight: new Set() });
+    port.onMessage((msg) => {
+      if (this.finished) return;
+      this.mailbox.push({ worker: id, msg, at: this.o.now() });
+      this.wake?.();
+    });
+    port.post({ type: 'program', spec: this.o.spec, heartbeatMs: this.o.heartbeatMs });
+    this.emit({ kind: 'spawn', worker: id, at: this.elapsed() });
+  }
+
+  private makeReady(path: Path): void {
+    const grain = this.grains.get(path)!;
+    grain.state = 'ready';
+    this.ready[path.length].push(path);
+  }
+
+  private onMessage(id: number, msg: FromWorker<R>, at: number): void {
+    const worker = this.workers.get(id);
+    if (!worker || worker.state === 'dead' || this.finished) return; // fenced
+    worker.lastSeen = Math.max(worker.lastSeen, at);
+    if (msg.type === 'ready') {
+      worker.state = 'ready';
+      this.emit({ kind: 'ready', worker: id, at: this.elapsed(), ms: msg.ms });
+    } else if (msg.type === 'done') {
+      this.onDone(worker, msg);
+    } else if (msg.type === 'error') {
+      this.declareDead(worker, 'error');
+    }
+  }
+
+  private onDone(worker: WorkerState<S, R>, msg: Extract<FromWorker<R>, { type: 'done' }>): void {
+    const attempt = this.attempts.get(msg.id);
+    this.attempts.delete(msg.id);
+    worker.inflight.delete(msg.id);
+    if (!attempt) return;
+    const grain = this.grains.get(attempt.path)!;
+    grain.running.delete(msg.id);
+    if (grain.state === 'done') {
+      this.stats.wasted++;
+      return;
+    }
+    if (this.o.check) {
+      this.stats.checks++;
+      if (!this.o.check(attempt.path, msg.result, this.o.random)) {
+        this.stats.rejected++;
+        this.emit({ kind: 'rejected', worker: worker.id, path: attempt.path, at: this.elapsed() });
+        if (grain.running.size === 0) this.requeue(grain);
+        this.declareDead(worker, 'failed-check');
+        return;
+      }
+    }
+    const now = this.o.now();
+    this.turnaround.push(now - attempt.start);
+    if (this.turnaround.length > 64) this.turnaround.shift();
+    const local = this.owner(attempt.path, this.readyIds()) === worker.id;
+    if (local) this.stats.local++;
+    this.stats.perWorker[worker.id] = (this.stats.perWorker[worker.id] ?? 0) + 1;
+    grain.state = 'done';
+    grain.by = worker.id;
+    this.best.set(attempt.path, msg.result);
+    this.suspect.delete(attempt.path);
+    this.doneCount++;
+    this.emit({ kind: 'grain', path: attempt.path, result: msg.result, worker: worker.id, ms: msg.ms, at: this.elapsed(), local });
+    const level = attempt.path.length;
+    if (--this.levelLeft[level] === 0) {
+      this.stats.levelAt[level] = this.elapsed();
+      this.emit({ kind: 'level', level, at: this.elapsed() });
+    }
+    if (level < this.levels - 1) {
+      for (let d = 0; d < this.arity; d++) {
+        const child = attempt.path + d;
+        if (this.grains.get(child)!.state === 'blocked') this.makeReady(child);
+      }
+    }
+    if (this.doneCount === this.grains.size) this.finish(true);
+  }
+
+  private requeue(grain: GrainState): void {
+    grain.state = 'ready';
+    this.ready[grain.path.length].unshift(grain.path);
+  }
+
+  private readyIds(): number[] {
+    return [...this.workers.values()].filter((w) => w.state === 'ready').map((w) => w.id);
+  }
+
+  private owner(path: Path, live: number[]): number {
+    return rendezvous(placementKey(path, this.o.placementDigits), live);
+  }
+
+  private dispatch(): void {
+    if (this.finished) return;
+    const live = this.readyIds();
+    if (live.length === 0) return;
+    // First every worker takes grains it owns, then idle workers steal.
+    for (const steal of [false, true]) {
+      let progress = true;
+      while (progress) {
+        progress = false;
+        for (const id of live) {
+          const worker = this.workers.get(id)!;
+          if (worker.state !== 'ready' || worker.inflight.size >= this.o.window) continue;
+          const path = this.pick(id, live, steal);
+          if (path === null) continue;
+          this.send(worker, path);
+          progress = true;
+        }
+      }
+    }
+  }
+
+  /** A grain from the coarsest level that has ready grains. */
+  private pick(worker: number, live: number[], steal: boolean): Path | null {
+    for (const queue of this.ready) {
+      if (queue.length === 0) continue;
+      const scan = Math.min(queue.length, 256);
+      for (let i = 0; i < scan; i++) {
+        if (this.owner(queue[i], live) === worker) return queue.splice(i, 1)[0];
+      }
+      return steal ? queue.shift()! : null;
+    }
+    return null;
+  }
+
+  private send(worker: WorkerState<S, R>, path: Path): void {
+    const id = this.nextAttempt++;
+    const grain = this.grains.get(path)!;
+    this.attempts.set(id, { path, worker: worker.id, start: this.o.now() });
+    worker.inflight.add(id);
+    grain.running.add(id);
+    grain.state = 'running';
+    this.stats.attempts++;
+    worker.port.post({ type: 'grain', id, path });
+  }
+
+  private declareDead(worker: WorkerState<S, R>, reason: DeathReason): void {
+    if (worker.state === 'dead') return;
+    worker.state = 'dead';
+    worker.port.terminate();
+    let reissued = 0;
+    for (const id of worker.inflight) {
+      const attempt = this.attempts.get(id);
+      this.attempts.delete(id);
+      if (!attempt) continue;
+      const grain = this.grains.get(attempt.path)!;
+      grain.running.delete(id);
+      if (grain.state !== 'done' && grain.running.size === 0) {
+        this.requeue(grain);
+        reissued++;
+      }
+    }
+    worker.inflight.clear();
+    // A worker caught lying may have lied before: redo everything it
+    // delivered. Its results stay as the best estimate, marked suspect,
+    // until the redo replaces them (anytime: never blank).
+    let redone = 0;
+    if (reason === 'failed-check') {
+      for (const grain of this.grains.values()) {
+        if (grain.state !== 'done' || grain.by !== worker.id) continue;
+        grain.by = undefined;
+        this.suspect.add(grain.path);
+        this.doneCount--;
+        this.levelLeft[grain.path.length]++;
+        this.requeue(grain);
+        redone++;
+      }
+    }
+    const at = this.elapsed();
+    this.stats.deaths.push({ worker: worker.id, reason, at, reissued, redone });
+    this.emit({ kind: 'dead', worker: worker.id, reason, reissued, redone, at });
+    if (this.o.restart && this.stats.restarts < this.o.maxRestarts) {
+      this.stats.restarts++;
+      this.pendingSpawns.push(this.o.now() + this.o.restartDelayMs);
+    } else if (this.liveWorkers().length === 0) {
+      this.emit({ kind: 'stalled', at });
+      this.finish(false);
+    }
+  }
+
+  private hedge(now: number): void {
+    const sorted = [...this.turnaround].sort((a, b) => a - b);
+    const limit = Math.max(this.o.hedgeMinMs, this.o.hedgeFactor * sorted[sorted.length >> 1]);
+    const idle = [...this.workers.values()].filter((w) => w.state === 'ready' && w.inflight.size === 0);
+    if (idle.length === 0) return;
+    for (const [, attempt] of this.attempts) {
+      if (idle.length === 0) break;
+      if (now - attempt.start < limit) continue;
+      const grain = this.grains.get(attempt.path)!;
+      if (grain.state === 'done' || grain.running.size > 1) continue;
+      const to = idle.findIndex((w) => w.id !== attempt.worker);
+      if (to < 0) continue;
+      const [target] = idle.splice(to, 1);
+      this.stats.hedges++;
+      this.emit({ kind: 'hedge', path: attempt.path, from: attempt.worker, to: target.id, at: this.elapsed() });
+      this.send(target, attempt.path);
+    }
+  }
+
+  private finish(ok: boolean): void {
+    if (this.finished) return;
+    this.stats.ok = ok;
+    this.stats.doneAt = this.elapsed();
+    for (const w of this.workers.values()) if (w.state !== 'dead') w.port.terminate();
+    this.finished = true;
+    this.emit({ kind: 'done', stats: this.stats, at: this.stats.doneAt });
+  }
+}
+
+/** Level coverage of a set of results, as in `GrainTreeValue`. */
+function coverage(results: ReadonlyMap<Path, unknown>, levels: number, arity: number, firstLevel: number): number {
+  const perLevel = new Array<number>(levels).fill(0);
+  for (const path of results.keys()) perLevel[path.length]++;
+  let q = 0;
+  for (let l = firstLevel; l < levels; l++) q += perLevel[l] / arity ** l;
+  return q;
+}
+
+/** One moment of a distributed run, as a Value. See the file comment. */
+export class SchedulerValue<S, R> implements Value<SchedulerView<R>> {
+  readonly core: SchedulerCore<S, R>;
+  private readonly version: number;
+  private readonly snapshot: SchedulerView<R>;
+
+  /** A run that has not started: its first `refine()` starts the workers. */
+  static start<S, R>(options: SchedulerOptions<S, R>): SchedulerValue<S, R> {
+    return new SchedulerValue(new SchedulerCore(options));
+  }
+
+  constructor(core: SchedulerCore<S, R>) {
+    this.core = core;
+    this.version = core.version;
+    this.snapshot = core.view();
+  }
+
+  current(): SchedulerView<R> {
+    return this.snapshot;
+  }
+
+  quality(): number {
+    return coverage(this.snapshot.results, this.core.levels, this.core.arity, this.core.o.firstLevel);
+  }
+
+  refine(): { value: Value<SchedulerView<R>>; cost: number } {
+    if (this.version !== this.core.version) {
+      throw new Error('This scheduler value is stale: refine the newest one (a run has one timeline)');
+    }
+    if (!this.core.step()) return { value: this, cost: 0 };
+    return { value: new SchedulerValue(this.core), cost: 1 };
+  }
+
+  /**
+   * The trusted part of this moment as a plain `GrainTreeValue`: stop the
+   * cluster at any moment and finish the same program on one machine.
+   */
+  program(grain: GrainFn<R>): GrainTreeValue<R> {
+    const trusted = new Map<Path, R>();
+    for (const [path, r] of this.snapshot.results) if (!this.snapshot.suspect.has(path)) trusted.set(path, r);
+    return new GrainTreeValue(grain, { levels: this.core.levels, arity: this.core.arity, firstLevel: this.core.o.firstLevel }, trusted);
+  }
+}
+
+/**
+ * The event loop as the scheduler's clock: refine on every arriving message
+ * and every `tickMs`, until the run is over. This is the only asynchronous
+ * code in the runtime, and it only decides *when* to call `refine()`.
+ */
+export function drive<S, R>(
+  start: SchedulerValue<S, R>,
+  options: { tickMs?: number; onStep?: (value: SchedulerValue<S, R>) => void } = {},
+): { done: Promise<SchedulerValue<S, R>>; latest: () => SchedulerValue<S, R>; stop: () => void } {
+  let value = start;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let resolve!: (v: SchedulerValue<S, R>) => void;
+  const done = new Promise<SchedulerValue<S, R>>((r) => (resolve = r));
+  const finish = () => {
+    if (timer !== null) clearInterval(timer);
+    timer = null;
+    start.core.wake = null;
+    resolve(value);
+  };
+  // A message can arrive while a step is running (a worker that answers
+  // synchronously); it is taken in by one more step right after.
+  let busy = false;
+  let again = false;
+  const step = () => {
+    if (busy) {
+      again = true;
+      return;
+    }
+    busy = true;
+    try {
+      do {
+        again = false;
+        if (timer === null) return;
+        const next = value.refine();
+        value = next.value as SchedulerValue<S, R>;
+        options.onStep?.(value);
+        if (next.cost === 0 || value.core.done) finish();
+      } while (again);
+    } finally {
+      busy = false;
+    }
+  };
+  timer = setInterval(step, options.tickMs ?? 20);
+  start.core.wake = step;
+  queueMicrotask(step);
+  return {
+    done,
+    latest: () => value,
+    stop: () => {
+      value.core.stop();
+      value = new SchedulerValue(value.core);
+      finish();
+    },
+  };
+}

@@ -6,5 +6,7 @@ representation.
 
 - `run.ts` — `run(value, budget)`: refine until the budget is spent.
 - `distributed/` — refine a tree of grains (`GrainTreeValue`) on workers
-  that may crash, stall or lie, with a bit-identical final result. See
+  that may crash, stall or lie, with a bit-identical final result. The
+  scheduler doing it is itself a Value (`SchedulerValue`): one `refine()` is
+  one scheduling step. See
   [docs/distributed-runtime.md](../../docs/distributed-runtime.md).
