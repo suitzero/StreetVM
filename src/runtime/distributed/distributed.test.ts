@@ -153,6 +153,9 @@ describe('the distributed supervisor', () => {
     expect(stats.rejected).toBeGreaterThan(0);
     expect(stats.deaths.some((d) => d.worker === 1 && d.reason === 'failed-check')).toBe(true);
     sameResults(s.accepted(), reference(discGrain, DISC.levels));
+    // Redone grains are counted once: per-worker counts and local add up to the grains.
+    expect(Object.values(stats.perWorker).reduce((a, b) => a + b, 0)).toBe(stats.grains);
+    expect(stats.local).toBeLessThanOrEqual(stats.grains);
   });
 
   it('catches a worker that lies a little, and redoes everything it delivered', async () => {
@@ -164,7 +167,10 @@ describe('the distributed supervisor', () => {
     expect(stats.ok).toBe(true);
     const death = stats.deaths.find((d) => d.worker === 0);
     expect(death?.reason).toBe('failed-check');
+    expect(death!.redone).toBeGreaterThan(0);
     sameResults(s.accepted(), reference(discGrain, DISC.levels));
+    expect(Object.values(stats.perWorker).reduce((a, b) => a + b, 0)).toBe(stats.grains);
+    expect(stats.local).toBeLessThanOrEqual(stats.grains);
   });
 
   it('without a health clause a liar goes through — which is what the clause is for', async () => {

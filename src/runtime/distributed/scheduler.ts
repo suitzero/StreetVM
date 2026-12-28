@@ -78,7 +78,7 @@ export interface SchedulerStats {
   attempts: number;
   /** Results that arrived after another copy had already finished. */
   wasted: number;
-  /** Grains finished on the worker that owns them by placement. */
+  /** Grains finished on the worker that owns them by placement (a caught liar's grains are taken back out). */
   local: number;
   rejected: number;
   deaths: { worker: number; reason: DeathReason; at: number; reissued: number; redone: number }[];
@@ -86,7 +86,7 @@ export interface SchedulerStats {
   hedges: number;
   /** Results that went through `check`. */
   checks: number;
-  /** Grains finished per worker id. */
+  /** Grains finished per worker id, counting only results still accepted. */
   perWorker: Record<number, number>;
 }
 
@@ -129,6 +129,8 @@ interface GrainState {
   running: Set<number>;
   /** Worker whose result was accepted. */
   by?: number;
+  /** Whether that worker was the grain's placement owner. */
+  local?: boolean;
 }
 
 type Settings<S, R> = Required<Omit<SchedulerOptions<S, R>, 'check'>> & Pick<SchedulerOptions<S, R>, 'check'>;
@@ -354,6 +356,7 @@ export class SchedulerCore<S, R> {
     this.stats.perWorker[worker.id] = (this.stats.perWorker[worker.id] ?? 0) + 1;
     grain.state = 'done';
     grain.by = worker.id;
+    grain.local = local;
     this.best.set(attempt.path, msg.result);
     this.suspect.delete(attempt.path);
     this.doneCount++;
@@ -454,7 +457,11 @@ export class SchedulerCore<S, R> {
     if (reason === 'failed-check') {
       for (const grain of this.grains.values()) {
         if (grain.state !== 'done' || grain.by !== worker.id) continue;
+        // The liar's grains no longer count as finished, by it or locally.
+        if (grain.local) this.stats.local--;
+        this.stats.perWorker[worker.id]--;
         grain.by = undefined;
+        grain.local = undefined;
         this.suspect.add(grain.path);
         this.doneCount--;
         this.levelLeft[grain.path.length]++;
