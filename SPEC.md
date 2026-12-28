@@ -121,6 +121,11 @@ design: it is what lets one box and a datacenter run the same program.
 
 - `read / commit / tick` are **world runtime semantics**, not VM instructions.
 - `budget` is a **runtime/scheduler property**, not a VM instruction.
+- **REFINE is synchronous and never waits.** Asynchrony (workers, networks,
+  clocks) belongs to the substrate. The scheduler is itself a Value: its
+  `refine()` is one scheduling step over whatever has arrived, and something
+  outside the VM decides when to call it (decided 2026-12-28; see
+  docs/distributed-runtime.md).
 
 ## First experiments
 
@@ -141,7 +146,7 @@ failure of scope, not of engineering.
 
 1. **Now:** VALUE / REFINE / COMPOSE + π + image on the same interface.
 2. **Then:** a small world as a value — `World = Value`.
-3. **Later:** the scheduler itself as a value — `Scheduler = Value`.
+3. **Later:** the scheduler itself as a value — `Scheduler = Value`. *(First slice 2026-12-28: `SchedulerValue` in `src/runtime/distributed/`.)*
 4. **The philosophy, as architecture:** `code = data = value = refinable computation`.
 
 ## Rules for agents

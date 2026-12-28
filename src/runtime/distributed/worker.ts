@@ -116,3 +116,29 @@ export function localPort<S, R>(kernel: GrainKernel<S, R>): WorkerPort<S, R> {
     },
   };
 }
+
+/**
+ * A worker that answers inside `post`, in the same call. With it a whole
+ * distributed run is deterministic and needs no event loop: `run(scheduler,
+ * budget)` alone drives it. `beat()` sends one heartbeat, standing in for the
+ * heartbeat timer a real worker has.
+ */
+export function syncPort<S, R>(kernel: GrainKernel<S, R>): WorkerPort<S, R> & { beat(): void } {
+  const execute = createExecutor(kernel);
+  let toSupervisor: ((msg: FromWorker<R>) => void) | null = null;
+  let alive = true;
+  return {
+    post: (msg) => {
+      if (!alive) return;
+      const reply = execute(msg);
+      if (reply) toSupervisor?.(reply);
+    },
+    onMessage: (handler) => (toSupervisor = handler),
+    terminate: () => {
+      alive = false;
+    },
+    beat: () => {
+      if (alive) toSupervisor?.({ type: 'beat' });
+    },
+  };
+}

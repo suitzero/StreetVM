@@ -14,8 +14,12 @@ small pure computations ("grains"), named by tree paths.
   each level computed, summed (a finished tree of L levels has quality L),
   and `refine()` computes the next grain, coarsest level first, cost 1.
   `run(value, budget)` drives it unchanged.
-- **The runtime only decides where and when.** `Supervisor` refines the same
-  value on many workers. It never looks inside a result; what a grain means,
+- **The scheduler is a Value too.** `SchedulerValue` is one moment of a
+  distributed run; its `refine()` is one synchronous scheduling step (see
+  "Scheduler = Value" below). `Supervisor` is a thin event-driven face over
+  it.
+- **The runtime only decides where and when.** The scheduler refines the
+  same program value on many workers. It never looks inside a result; what a grain means,
   and how to check one, belongs to the program's kernel.
 - **One name for what, how precise and where.** A path's digits pick the
   part of the problem, its length is the level of detail, and its first
@@ -54,6 +58,8 @@ that converges to pi):
 | without the clause a liar's results go through | "without a health clause a liar goes through" |
 | no live workers and no restarts: the run ends, it does not hang | "stalls, without hanging" |
 | a straggler's grain is also sent to an idle worker | "hedges a straggler" |
+| the scheduler is a Value: a whole run via `run(scheduler, budget)` | scheduler.test.ts |
+| scheduler quality never drops, through random crashes and liars | scheduler.test.ts (property) |
 | stop at any moment and keep going on one machine | "can stop at any moment and hand over a Value" |
 | `quality(refine(v)) >= quality(v)` for any tree shape | property test (fast-check) |
 
@@ -80,17 +86,56 @@ that converges to pi):
    the scene cache, painting. StreetVM's tree knows paths and arity only, so
    octrees (arity 8) and binary trees (arity 2) work too.
 
+## Scheduler = Value (decided 2026-12-28)
+
+`Value.refine()` is synchronous; a cluster is not. The two ways out were an
+asynchronous form of REFINE (a new primitive in all but name) or making the
+scheduler itself a Value (SPEC roadmap step 3). The human chose the second.
+
+- `SchedulerValue.current()` is what the run knows now: the best result per
+  grain, which of them are suspect, and whether the run is over.
+- `quality()` is the level coverage of those results. A grain enters once
+  and is only replaced, never removed, so quality never drops — including
+  the moment a liar is caught: its results stay visible, marked suspect,
+  until the redo replaces them (anytime: never blank). Tested as a property
+  over random crashes and liars.
+- `refine()` is one scheduling step: take in the messages that arrived,
+  notice dead workers, restart, hedge, hand out grains. It never waits.
+  Cost 1 per step, so a budget is a number of scheduling steps; cost 0 once
+  the run is over.
+- **Asynchrony is the substrate's clock, not the VM's.** Messages wait in a
+  mailbox until the next refine. `run(value, budget)` drives a scheduler
+  whose workers answer synchronously (`syncPort`): a whole distributed run,
+  crashes and liars included, with no event loop. `drive()` drives it on a
+  timer and on every arriving message; it only decides *when* to refine.
+- **Linear values.** Each `SchedulerValue` is an immutable snapshot, but the
+  workers behind it are real, so a run has one timeline: refining an older
+  moment throws.
+- `program(grain)` turns any moment into the plain `GrainTreeValue` of its
+  trusted results, which one machine can finish.
+
+So the VM still has three primitives, and the runtime is written in them:
+the program is COMPOSE over grains, the scheduler is a VALUE, and both move
+only by REFINE.
+
+### The honest limit of a sampled health clause
+
+The property test found it: a liar that changes a small share of a result
+can pass every spot check until the run ends, and then its wrong grains stay
+in the final result. The guarantee is therefore: **exact if there was no liar,
+or once the liar is caught** (then everything it delivered is redone). More
+checks per grain shorten the window; only checking every value closes it.
+
 ## Open questions (not decided here)
 
-- **Async refinement.** `Value.refine()` is synchronous; a cluster is not.
-  The supervisor therefore has its own `run(): Promise`, events and
-  `snapshot()`. Whether REFINE should allow an asynchronous form, or whether
-  this is exactly the roadmap's `Scheduler = Value`, is an architecture
-  decision for the human.
 - **Dependencies beyond the tree.** A grain waits only for its parent. Model
   inference (layer L+1 needs layer L) needs a dataflow order; GFL has a
   second supervisor for tensors (`src/tensor/vm.ts`) that does this and has
   not moved yet.
+- **Scheduler policy as refinement.** Today a step's policy (coarsest first,
+  owners first, then steal) is fixed. With the scheduler a Value, a better
+  policy can be a better refinement of it, chosen by gain/cost like
+  `CompositeValue` chooses which child to refine.
 
 ## What it is not yet
 

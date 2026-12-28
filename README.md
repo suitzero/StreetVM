@@ -31,6 +31,6 @@ npm run build   # typecheck + build
 
 ## Status
 
-v0.2 — core (Tasks 1–8) done; distributed runtime, first slice (Task 9). Used by [GFL](https://github.com/suitzero/gfl) for its anytime renderer.
+v0.2 — core (Tasks 1–8) done; distributed runtime, first slice (Task 9); the scheduler is a Value (Task 10). Used by [GFL](https://github.com/suitzero/gfl) for its anytime renderer.
 
 Use from another project: `npm install github:suitzero/StreetVM` (builds on install), then `import { Supervisor, GrainTreeValue } from '@suitzero/anytime-vm'`.
