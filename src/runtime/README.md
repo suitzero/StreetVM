@@ -1,8 +1,10 @@
-# src/runtime — placeholder (not yet)
+# src/runtime — the ANYTIME RUNTIME layer
 
-Future home of the ANYTIME RUNTIME layer: budget, scheduling,
-distribution, parallelism.
+Budget, scheduling, distribution, parallelism. Not VM instructions: this
+layer only calls the VM's primitives and never reaches into a value's
+representation.
 
-Not a VM instruction. Not started. The VM core must be proven first —
-see SPEC.md "Layers". When this layer starts, it may only call the VM's
-three primitives; it may never reach into a value's representation.
+- `run.ts` — `run(value, budget)`: refine until the budget is spent.
+- `distributed/` — refine a tree of grains (`GrainTreeValue`) on workers
+  that may crash, stall or lie, with a bit-identical final result. See
+  [docs/distributed-runtime.md](../../docs/distributed-runtime.md).

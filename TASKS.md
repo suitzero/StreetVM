@@ -91,6 +91,13 @@ Done when: tests green in CI show a budget ladder over world snapshots
 with monotone quality, driven by `run(value, budget)`; and no import from
 `src/world/` exists inside `src/vm/`.
 
+## Task 9 — Distributed runtime, first slice ✅ (2026-12-28)
+
+Moved from GFL (`src/vm/`), generalized: tree-addressed grains as a Value
+(`GrainTreeValue`), a supervisor that refines it on workers that may crash,
+stall or lie, and a bit-identical final result. GFL now depends on it.
+Design note: docs/distributed-runtime.md.
+
 ---
 
 ## Agent prompt template (for the sprint loop)

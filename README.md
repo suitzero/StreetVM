@@ -18,8 +18,8 @@ Value/Refiner objects. Same task list ([TASKS.md](TASKS.md)), both tracks.
 
 - `src/vm/` — the three primitives. Substrate-agnostic core.
 - `src/experiments/` — π digits and progressive image rendering on the identical interface.
-- `src/runtime/` — *future*: budget, scheduling, distribution (placeholder).
-- `src/world/` — *future*: read/commit/tick semantics (placeholder).
+- `src/runtime/` — budget (`run`) and the distributed runtime: grain trees on workers that may crash, stall or lie ([design note](docs/distributed-runtime.md)).
+- `src/world/` — first slice of World = Value.
 
 ## Develop
 
@@ -31,4 +31,6 @@ npm run build   # typecheck + build
 
 ## Status
 
-v0.1 — design stage. Core not yet implemented.
+v0.2 — core (Tasks 1–8) done; distributed runtime, first slice (Task 9). Used by [GFL](https://github.com/suitzero/gfl) for its anytime renderer.
+
+Use from another project: `npm install github:suitzero/StreetVM` (builds on install), then `import { Supervisor, GrainTreeValue } from '@suitzero/anytime-vm'`.
