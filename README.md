@@ -21,6 +21,7 @@ Value/Refiner objects. Same task list ([TASKS.md](TASKS.md)), both tracks.
 - `src/runtime/` — budget (`run`) and the distributed runtime: grain trees on workers that may crash, stall or lie ([design note](docs/distributed-runtime.md)).
 - `src/world/` — first slice of World = Value.
 - `src/circuit/` — string diagrams → Verilog: a REFINE loop as a circuit, checked bit for bit in Icarus Verilog and Verilator ([note](docs/circuit.md)).
+- `src/examples/guess-check/` — a cache, a branch predictor and an LLM solver on the same Value ([result](docs/guess-check.md)).
 
 ## Develop
 
