@@ -107,6 +107,14 @@ making the scheduler a Value, not by adding an async REFINE.
 `run(scheduler, budget)` drives a whole run over `syncPort` workers;
 `drive()` is the event-loop clock. Supervisor is now a face over it.
 
+## Task 11 — REFINE as a circuit, steps 1–3 ✅ (2026-12-29)
+
+A string-diagram IR (traced symmetric monoidal: boxes, id/swap/copy/drop,
+seq/par, register-guarded trace) in `src/circuit/`, a Verilog generator,
+and ImageValue's REFINE written in it. Icarus Verilog and Verilator match
+ImageValue bit for bit per clock and per REFINE step. Board (step 4) waits
+for the human. Note: docs/circuit.md.
+
 ---
 
 ## Agent prompt template (for the sprint loop)
