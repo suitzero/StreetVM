@@ -4,9 +4,9 @@
  * `scheduler.ts`) refined by `drive()`: every decision is one synchronous
  * `refine()` of the scheduler, and the event loop only says when.
  *
- * - Order: a grain becomes ready when its parent is done, and the coarsest
- *   ready level goes first, so detail grows level by level with no global
- *   barrier. Every level is complete on its own: anytime.
+ * - Order: a grain becomes ready when its parent is done (a tree) or every
+ *   grain it reads is done (a dataflow graph), and the coarsest ready level
+ *   (lowest rank) goes first, with no global barrier.
  * - Placement: a grain's owner is the rendezvous hash of its first digits
  *   over the live workers. Owners take their own grains first, idle workers
  *   steal the rest: placement is a preference, never a wait.
@@ -25,6 +25,7 @@ import {
   SchedulerValue, drive, type SchedulerEvent, type SchedulerOptions, type SchedulerStats,
 } from './scheduler.js';
 import type { GrainFn, GrainTreeValue, Path } from './tree.js';
+import type { GrainGraphValue } from './graph.js';
 
 export interface SupervisorOptions<S, R> extends SchedulerOptions<S, R> {
   /** Scheduling steps between messages, in milliseconds. */
@@ -87,10 +88,10 @@ export class Supervisor<S, R> {
   }
 
   /**
-   * The trusted results so far as a plain `GrainTreeValue`: stop the cluster
-   * at any moment and keep refining the same program on one machine.
+   * The trusted results so far as a plain single-machine value: stop the
+   * cluster at any moment and keep refining the same program on one machine.
    */
-  snapshot(grain: GrainFn<R>): GrainTreeValue<R> {
+  snapshot(grain: GrainFn<R>): GrainTreeValue<R> | GrainGraphValue<R> {
     return new SchedulerValue(this.core).program(grain);
   }
 

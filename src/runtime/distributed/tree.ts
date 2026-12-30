@@ -26,8 +26,12 @@ import type { Value } from '../../vm/value.js';
 
 export type Path = string;
 
-/** A program's grains: a pure function from path to result. */
-export type GrainFn<R> = (path: Path) => R;
+/**
+ * A program's grains: a pure function from path to result. Grains of a
+ * dataflow graph (`graph.ts`) also get `input`, which returns the result of a
+ * grain they read; tree grains ignore it.
+ */
+export type GrainFn<R> = (path: Path, input?: (dep: Path) => R) => R;
 
 /**
  * How workers compute grains. `load` runs on every worker (and wherever a

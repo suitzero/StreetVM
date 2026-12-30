@@ -196,7 +196,7 @@ describe('the distributed supervisor', () => {
     let snap: GrainTreeValue<Uint8Array> | null = null;
     const { s, done } = startDisc({}, (e, sup) => {
       if (e.kind === 'level' && e.level === 1 && !snap) {
-        snap = sup.snapshot(discGrain);
+        snap = sup.snapshot(discGrain) as GrainTreeValue<Uint8Array>;
         sup.stop();
       }
     });
