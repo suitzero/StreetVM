@@ -29,12 +29,20 @@
 import type { Value } from '../../vm/value.js';
 import type { FromWorker, FaultMode, WorkerPort } from './protocol.js';
 import { GrainTreeValue, allPaths, placementKey, rendezvous, type GrainFn, type Path } from './tree.js';
+import { GrainGraphValue, rankCoverage, ranks, type GrainGraph } from './graph.js';
 
 export interface SchedulerOptions<S, R> {
   /** The program, sent to every worker. */
   spec: S;
-  /** Levels of the grain tree; the last level is the exact answer. */
-  levels: number;
+  /** Levels of the grain tree; the last level is the exact answer. Not used with `graph`. */
+  levels?: number;
+  /**
+   * A dataflow program instead of a tree: grains with inputs (see
+   * `graph.ts`). A grain is sent once every grain it reads is done, its
+   * worker receives those results first, and a result taken back takes back
+   * everything computed from it. Levels become ranks.
+   */
+  graph?: GrainGraph;
   arity?: number;
   /** Skip the levels before this one (no anytime). Used to measure what the coarse levels cost. */
   firstLevel?: number;
@@ -45,7 +53,7 @@ export interface SchedulerOptions<S, R> {
    * recomputes a few random samples of it and compares exactly. Without it
    * every result is accepted.
    */
-  check?: (path: Path, result: R, random: () => number) => boolean;
+  check?: (path: Path, result: R, random: () => number, input: (dep: Path) => R) => boolean;
   /** Grains sent to one worker before it answers. */
   window?: number;
   /** Path digits that decide placement (arity^digits placement keys). */
@@ -69,7 +77,7 @@ export interface SchedulerStats {
   ok: boolean;
   grains: number;
   levels: number;
-  /** Milliseconds from start until each level was complete. */
+  /** Milliseconds from start until each level (rank, for a graph) was complete. */
   levelAt: number[];
   doneAt: number;
   /** Scheduling steps taken (refines). */
@@ -86,6 +94,10 @@ export interface SchedulerStats {
   hedges: number;
   /** Results that went through `check`. */
   checks: number;
+  /** Results sent to workers as inputs (dataflow graphs). */
+  inputsSent: number;
+  /** Grains taken back because a grain they read was taken back (dataflow graphs). */
+  downstream: number;
   /** Grains finished per worker id, counting only results still accepted. */
   perWorker: Record<number, number>;
 }
@@ -121,19 +133,29 @@ interface WorkerState<S, R> {
   spawnedAt: number;
   lastSeen: number;
   inflight: Set<number>;
+  /** Input versions this worker holds. */
+  holds: Map<Path, number>;
 }
 
 interface GrainState {
   path: Path;
   state: 'blocked' | 'ready' | 'running' | 'done';
   running: Set<number>;
+  /** Queue index: the tree level, or the graph rank. */
+  rank: number;
+  /** Grains this one waits for (tree: its parent). */
+  reads: readonly Path[];
+  /** Grains waiting for this one. */
+  dependents: Path[];
+  /** Bumped whenever a new result is accepted, so workers holding an old copy get the new one. */
+  version: number;
   /** Worker whose result was accepted. */
   by?: number;
   /** Whether that worker was the grain's placement owner. */
   local?: boolean;
 }
 
-type Settings<S, R> = Required<Omit<SchedulerOptions<S, R>, 'check'>> & Pick<SchedulerOptions<S, R>, 'check'>;
+type Settings<S, R> = Required<Omit<SchedulerOptions<S, R>, 'check' | 'graph' | 'levels'>> & Pick<SchedulerOptions<S, R>, 'check' | 'graph' | 'levels'>;
 
 /**
  * The mutable side of a run: workers, mailbox, grain states. Only
@@ -150,6 +172,11 @@ export class SchedulerCore<S, R> {
   version = 0;
   /** Called when a message arrives, so a driver can refine at once. */
   wake: (() => void) | null = null;
+  /** Results are inputs: dataflow graph mode. */
+  readonly data: boolean;
+  readonly rank = new Map<Path, number>();
+  /** Grains per rank. */
+  readonly rankSize: number[] = [];
   private readonly workers = new Map<number, WorkerState<S, R>>();
   private readonly grains = new Map<Path, GrainState>();
   private readonly best = new Map<Path, R>();
@@ -175,18 +202,42 @@ export class SchedulerCore<S, R> {
       now: () => performance.now(), random: Math.random,
       ...options,
     } as Settings<S, R>;
-    this.levels = this.o.levels;
     this.arity = this.o.arity;
-    for (const path of allPaths(this.levels - 1, this.arity)) {
-      if (path.length < this.o.firstLevel) continue;
-      this.grains.set(path, { path, state: 'blocked', running: new Set() });
-      this.levelLeft[path.length] = (this.levelLeft[path.length] ?? 0) + 1;
+    this.data = options.graph !== undefined;
+    const graph = options.graph;
+    if (graph) {
+      for (const [path, r] of ranks(graph)) this.rank.set(path, r);
+      for (const path of graph.paths) this.addGrain(path, this.rank.get(path)!, graph.reads(path));
+    } else {
+      if (options.levels === undefined) throw new Error('A scheduler needs `levels` (a grain tree) or `graph`');
+      for (const path of allPaths(options.levels - 1, this.arity)) {
+        if (path.length < this.o.firstLevel) continue;
+        this.rank.set(path, path.length);
+        this.addGrain(path, path.length, path.length > this.o.firstLevel ? [path.slice(0, -1)] : []);
+      }
     }
+    this.levels = graph ? this.rankSize.length : options.levels!;
+    for (let r = 0; r < this.levels; r++) {
+      this.rankSize[r] ??= 0;
+      this.levelLeft[r] ??= 0;
+    }
+    for (const grain of this.grains.values()) for (const dep of grain.reads) this.grains.get(dep)!.dependents.push(grain.path);
     for (let l = 0; l < this.levels; l++) this.ready.push([]);
     this.stats = {
       ok: false, grains: this.grains.size, levels: this.levels, levelAt: [], doneAt: NaN, steps: 0, attempts: 0, wasted: 0,
-      local: 0, rejected: 0, deaths: [], restarts: 0, hedges: 0, checks: 0, perWorker: {},
+      local: 0, rejected: 0, deaths: [], restarts: 0, hedges: 0, checks: 0, inputsSent: 0, downstream: 0, perWorker: {},
     };
+  }
+
+  private addGrain(path: Path, rank: number, reads: readonly Path[]): void {
+    this.grains.set(path, { path, state: 'blocked', running: new Set(), rank, reads, dependents: [], version: 0 });
+    this.levelLeft[rank] = (this.levelLeft[rank] ?? 0) + 1;
+    this.rankSize[rank] = (this.rankSize[rank] ?? 0) + 1;
+  }
+
+  /** Level coverage of a set of results (same measure as `GrainTreeValue` and `GrainGraphValue`). */
+  coverage(results: ReadonlyMap<Path, unknown>): number {
+    return rankCoverage(results.keys(), this.rank, this.rankSize);
   }
 
   on(listener: (event: SchedulerEvent<R>) => void): void {
@@ -261,7 +312,7 @@ export class SchedulerCore<S, R> {
       if (Number.isNaN(this.startedAt)) {
         this.startedAt = now;
         for (let i = 0; i < this.o.workers; i++) this.spawnWorker();
-        for (const grain of this.grains.values()) if (grain.path.length === this.o.firstLevel) this.makeReady(grain.path);
+        for (const grain of this.grains.values()) if (grain.reads.length === 0) this.makeReady(grain.path);
       }
       while (this.pendingSpawns.length && this.pendingSpawns[0] <= now && !this.finished) {
         this.pendingSpawns.shift();
@@ -297,7 +348,7 @@ export class SchedulerCore<S, R> {
     const id = this.nextWorker++;
     const port = this.o.spawn(id);
     const now = this.o.now();
-    this.workers.set(id, { id, port, state: 'starting', spawnedAt: now, lastSeen: now, inflight: new Set() });
+    this.workers.set(id, { id, port, state: 'starting', spawnedAt: now, lastSeen: now, inflight: new Set(), holds: new Map() });
     port.onMessage((msg) => {
       if (this.finished) return;
       this.mailbox.push({ worker: id, msg, at: this.o.now() });
@@ -310,7 +361,20 @@ export class SchedulerCore<S, R> {
   private makeReady(path: Path): void {
     const grain = this.grains.get(path)!;
     grain.state = 'ready';
-    this.ready[path.length].push(path);
+    this.ready[grain.rank].push(path);
+  }
+
+  private inputsDone(grain: GrainState): boolean {
+    return grain.reads.every((dep) => this.grains.get(dep)!.state === 'done');
+  }
+
+  /** What a grain function or check sees as its inputs: trusted results of the grains it reads. */
+  private inputOf(path: Path): (dep: Path) => R {
+    const reads = this.grains.get(path)!.reads;
+    return (dep) => {
+      if (!reads.includes(dep)) throw new Error(`Grain ${JSON.stringify(path)} does not read ${JSON.stringify(dep)}`);
+      return this.best.get(dep)!;
+    };
   }
 
   private onMessage(id: number, msg: FromWorker<R>, at: number): void {
@@ -340,7 +404,7 @@ export class SchedulerCore<S, R> {
     }
     if (this.o.check) {
       this.stats.checks++;
-      if (!this.o.check(attempt.path, msg.result, this.o.random)) {
+      if (!this.o.check(attempt.path, msg.result, this.o.random, this.inputOf(attempt.path))) {
         this.stats.rejected++;
         this.emit({ kind: 'rejected', worker: worker.id, path: attempt.path, at: this.elapsed() });
         if (grain.running.size === 0) this.requeue(grain);
@@ -355,29 +419,32 @@ export class SchedulerCore<S, R> {
     if (local) this.stats.local++;
     this.stats.perWorker[worker.id] = (this.stats.perWorker[worker.id] ?? 0) + 1;
     grain.state = 'done';
+    grain.version++;
     grain.by = worker.id;
     grain.local = local;
     this.best.set(attempt.path, msg.result);
     this.suspect.delete(attempt.path);
     this.doneCount++;
     this.emit({ kind: 'grain', path: attempt.path, result: msg.result, worker: worker.id, ms: msg.ms, at: this.elapsed(), local });
-    const level = attempt.path.length;
+    const level = grain.rank;
     if (--this.levelLeft[level] === 0) {
       this.stats.levelAt[level] = this.elapsed();
       this.emit({ kind: 'level', level, at: this.elapsed() });
     }
-    if (level < this.levels - 1) {
-      for (let d = 0; d < this.arity; d++) {
-        const child = attempt.path + d;
-        if (this.grains.get(child)!.state === 'blocked') this.makeReady(child);
-      }
+    for (const next of grain.dependents) {
+      const g = this.grains.get(next)!;
+      if (g.state === 'blocked' && this.inputsDone(g)) this.makeReady(next);
     }
     if (this.doneCount === this.grains.size) this.finish(true);
   }
 
   private requeue(grain: GrainState): void {
+    if (this.data && !this.inputsDone(grain)) {
+      grain.state = 'blocked';
+      return;
+    }
     grain.state = 'ready';
-    this.ready[grain.path.length].unshift(grain.path);
+    this.ready[grain.rank].unshift(grain.path);
   }
 
   private readyIds(): number[] {
@@ -385,7 +452,8 @@ export class SchedulerCore<S, R> {
   }
 
   private owner(path: Path, live: number[]): number {
-    return rendezvous(placementKey(path, this.o.placementDigits), live);
+    const key = this.o.graph ? (this.o.graph.place?.(path) ?? path) : placementKey(path, this.o.placementDigits);
+    return rendezvous(key, live);
   }
 
   private dispatch(): void {
@@ -430,6 +498,15 @@ export class SchedulerCore<S, R> {
     grain.running.add(id);
     grain.state = 'running';
     this.stats.attempts++;
+    if (this.data) {
+      for (const dep of grain.reads) {
+        const from = this.grains.get(dep)!;
+        if (worker.holds.get(dep) === from.version) continue;
+        worker.holds.set(dep, from.version);
+        this.stats.inputsSent++;
+        worker.port.post({ type: 'input', path: dep, result: this.best.get(dep)! });
+      }
+    }
     worker.port.post({ type: 'grain', id, path });
   }
 
@@ -455,19 +532,16 @@ export class SchedulerCore<S, R> {
     // until the redo replaces them (anytime: never blank).
     let redone = 0;
     if (reason === 'failed-check') {
+      const taken: GrainState[] = [];
       for (const grain of this.grains.values()) {
         if (grain.state !== 'done' || grain.by !== worker.id) continue;
-        // The liar's grains no longer count as finished, by it or locally.
-        if (grain.local) this.stats.local--;
-        this.stats.perWorker[worker.id]--;
-        grain.by = undefined;
-        grain.local = undefined;
-        this.suspect.add(grain.path);
-        this.doneCount--;
-        this.levelLeft[grain.path.length]++;
-        this.requeue(grain);
+        this.takeBack(grain);
+        taken.push(grain);
         redone++;
       }
+      // Dataflow: whatever was computed from a taken-back result is taken back too.
+      if (this.data) taken.push(...this.takeBackDownstream(taken));
+      for (const grain of taken) this.requeue(grain);
     }
     const at = this.elapsed();
     this.stats.deaths.push({ worker: worker.id, reason, at, reissued, redone });
@@ -479,6 +553,55 @@ export class SchedulerCore<S, R> {
       this.emit({ kind: 'stalled', at });
       this.finish(false);
     }
+  }
+
+  /** A done grain stops counting as finished; its result stays as the best estimate, marked suspect. */
+  private takeBack(grain: GrainState): void {
+    if (grain.local) this.stats.local--;
+    if (grain.by !== undefined) this.stats.perWorker[grain.by]--;
+    grain.by = undefined;
+    grain.local = undefined;
+    grain.state = 'blocked';
+    this.suspect.add(grain.path);
+    this.doneCount--;
+    this.levelLeft[grain.rank]++;
+  }
+
+  /**
+   * Every grain that reads a taken-back grain, directly or not: done ones are
+   * taken back, running ones lose their attempts (their answers would come
+   * from old inputs and are ignored), ready ones leave the queue. All of
+   * them wait again.
+   */
+  private takeBackDownstream(from: GrainState[]): GrainState[] {
+    const seen = new Set(from.map((g) => g.path));
+    const out: GrainState[] = [];
+    const stack = [...from];
+    while (stack.length) {
+      for (const next of stack.pop()!.dependents) {
+        if (seen.has(next)) continue;
+        seen.add(next);
+        const g = this.grains.get(next)!;
+        stack.push(g);
+        if (g.state === 'blocked') continue; // never started: it waits anyway
+        this.stats.downstream++;
+        if (g.state === 'done') this.takeBack(g);
+        else if (g.state === 'ready') {
+          const queue = this.ready[g.rank];
+          queue.splice(queue.indexOf(next), 1);
+        } else {
+          for (const id of g.running) {
+            const attempt = this.attempts.get(id);
+            this.attempts.delete(id);
+            if (attempt) this.workers.get(attempt.worker)?.inflight.delete(id);
+          }
+          g.running.clear();
+        }
+        g.state = 'blocked';
+        out.push(g);
+      }
+    }
+    return out;
   }
 
   private hedge(now: number): void {
@@ -510,15 +633,6 @@ export class SchedulerCore<S, R> {
   }
 }
 
-/** Level coverage of a set of results, as in `GrainTreeValue`. */
-function coverage(results: ReadonlyMap<Path, unknown>, levels: number, arity: number, firstLevel: number): number {
-  const perLevel = new Array<number>(levels).fill(0);
-  for (const path of results.keys()) perLevel[path.length]++;
-  let q = 0;
-  for (let l = firstLevel; l < levels; l++) q += perLevel[l] / arity ** l;
-  return q;
-}
-
 /** One moment of a distributed run, as a Value. See the file comment. */
 export class SchedulerValue<S, R> implements Value<SchedulerView<R>> {
   readonly core: SchedulerCore<S, R>;
@@ -541,7 +655,7 @@ export class SchedulerValue<S, R> implements Value<SchedulerView<R>> {
   }
 
   quality(): number {
-    return coverage(this.snapshot.results, this.core.levels, this.core.arity, this.core.o.firstLevel);
+    return this.core.coverage(this.snapshot.results);
   }
 
   refine(): { value: Value<SchedulerView<R>>; cost: number } {
@@ -553,12 +667,15 @@ export class SchedulerValue<S, R> implements Value<SchedulerView<R>> {
   }
 
   /**
-   * The trusted part of this moment as a plain `GrainTreeValue`: stop the
-   * cluster at any moment and finish the same program on one machine.
+   * The trusted part of this moment as a plain single-machine value
+   * (`GrainTreeValue`, or `GrainGraphValue` for a graph): stop the cluster
+   * at any moment and finish the same program on one machine.
    */
-  program(grain: GrainFn<R>): GrainTreeValue<R> {
+  program(grain: GrainFn<R>): GrainTreeValue<R> | GrainGraphValue<R> {
     const trusted = new Map<Path, R>();
     for (const [path, r] of this.snapshot.results) if (!this.snapshot.suspect.has(path)) trusted.set(path, r);
+    const graph = this.core.o.graph;
+    if (graph) return new GrainGraphValue(grain, graph, trusted);
     return new GrainTreeValue(grain, { levels: this.core.levels, arity: this.core.arity, firstLevel: this.core.o.firstLevel }, trusted);
   }
 }

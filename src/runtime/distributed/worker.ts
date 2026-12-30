@@ -12,8 +12,15 @@ const clock = (): number => performance.now();
 export function createExecutor<S, R>(
   kernel: GrainKernel<S, R>,
   now: () => number = clock,
-): (msg: ToWorker<S>) => FromWorker<R> | null {
+): (msg: ToWorker<S, R>) => FromWorker<R> | null {
   let grain: GrainFn<R> | null = null;
+  // Results of other grains this worker was sent as inputs.
+  const inputs = new Map<string, R>();
+  const input = (dep: string): R => {
+    const r = inputs.get(dep);
+    if (r === undefined) throw new Error(`Input ${JSON.stringify(dep)} was not sent to this worker`);
+    return r;
+  };
   let fault: { mode: FaultMode; amount: number } = { mode: 'none', amount: 0 };
   let seed = 0;
   // A fixed LCG, so a lying worker lies the same way on every run.
@@ -26,19 +33,24 @@ export function createExecutor<S, R>(
     if (msg.type === 'program') {
       const start = now();
       grain = kernel.load(msg.spec);
+      inputs.clear();
       return { type: 'ready', ms: now() - start };
     }
     if (msg.type === 'fault') {
       fault = { mode: msg.mode, amount: msg.amount };
       return null;
     }
+    if (msg.type === 'input') {
+      inputs.set(msg.path, msg.result);
+      return null;
+    }
     if (!grain) return { type: 'error', id: msg.id, message: 'No program yet' };
     const start = now();
     try {
-      let result = grain(msg.path);
+      let result = grain(msg.path, input);
       if (fault.mode === 'slow') {
         // A slow machine: redo the same work, so the delay is real CPU time.
-        for (let k = 1; k < fault.amount; k++) result = grain(msg.path);
+        for (let k = 1; k < fault.amount; k++) result = grain(msg.path, input);
       }
       if (fault.mode === 'lie') {
         if (!kernel.corrupt) throw new Error('This kernel cannot lie');
@@ -61,11 +73,11 @@ export function createExecutor<S, R>(
 export function serveWorker<S, R>(
   kernel: GrainKernel<S, R>,
   post: (msg: FromWorker<R>, transfer?: ArrayBuffer[]) => void,
-  listen: (handler: (msg: ToWorker<S>) => void) => void,
+  listen: (handler: (msg: ToWorker<S, R>) => void) => void,
 ): () => void {
   const execute = createExecutor(kernel);
   let beat: ReturnType<typeof setInterval> | null = null;
-  const queue: ToWorker<S>[] = [];
+  const queue: ToWorker<S, R>[] = [];
   let scheduled = false;
   const runNext = () => {
     scheduled = false;
@@ -100,7 +112,7 @@ export function serveWorker<S, R>(
 /** A worker in this thread, with delivery deferred like a real channel. For tests and single-machine runs. */
 export function localPort<S, R>(kernel: GrainKernel<S, R>): WorkerPort<S, R> {
   let toSupervisor: ((msg: FromWorker<R>) => void) | null = null;
-  let toWorker: ((msg: ToWorker<S>) => void) | null = null;
+  let toWorker: ((msg: ToWorker<S, R>) => void) | null = null;
   let alive = true;
   const stop = serveWorker(
     kernel,

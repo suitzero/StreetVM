@@ -158,12 +158,48 @@ runs each.
   stops being a merge, and summing partial results double counts a repeated
   message. Kept as the candidate, with that as the trigger.
 
+## Dataflow grains (2026-12-30)
+
+A tree grain is a pure function of its path; the tree only orders the work.
+Two workloads needed more: a bottom-up sum (a node adds its two children's
+sums) and a layer chain (every block of a layer reads every block of the layer
+before, as in model inference; GFL's tensor supervisor is the third). Option
+`graph` (`graph.ts`) makes a run a dataflow graph: each grain lists the grains
+it reads.
+
+- **Order.** A grain is sent only after every grain it reads is done. Ranks
+  (longest input chain) replace levels: the ready queues, `levelAt`, and
+  quality (share of each rank done, summed) all use them, so a tree is just
+  the graph where a grain reads its parent, and every tree test passes
+  unchanged.
+- **Inputs.** Before sending a grain, the scheduler sends the worker each
+  input it does not already hold (`{type:'input'}`, tracked per worker and per
+  result version). The grain function gets `input(dep)`, which throws for
+  anything it did not declare. Sent once per worker per result: in a 4-layer
+  chain of 16 grains with 3 workers, 36 input messages, against 48 if inputs
+  rode with every grain and 48 if every result went to every worker (128 with
+  8 workers). A sum tree reads each result once, so it sends exactly 62 for
+  63 grains.
+- **Taking back.** A caught liar's results are taken back as before, and now
+  also everything computed from them, transitively: done grains become
+  suspect and wait again, running ones lose their attempts (answers computed
+  from old inputs are dropped), ready ones leave the queue. Workers holding an
+  old copy get the new one before their next grain that reads it. The check
+  receives the trusted inputs, so it can verify a grain against what it read.
+- **Tests** (`dataflow.test.ts`, both workloads): same bits as the
+  single-machine `GrainGraphValue`; 60 random runs each with liars and crashes
+  where quality never drops, no worker is ever asked for a grain before its
+  inputs, and the answer is exact once the liar is caught. With the
+  taking-back of downstream grains switched off, both properties fail.
+- **Steps.** With enough workers a run takes about one step per rank (layer
+  chain: 5 steps for 4 ranks), so ranks run back to back with no barrier
+  beyond the inputs themselves.
+
 ## Open questions (not decided here)
 
-- **Dependencies beyond the tree.** A grain waits only for its parent. Model
-  inference (layer L+1 needs layer L) needs a dataflow order; GFL has a
-  second supervisor for tensors (`src/tensor/vm.ts`) that does this and has
-  not moved yet.
+- **Moving GFL's tensor supervisor here.** `src/tensor/vm.ts` in GFL does
+  dataflow over tensors with its own protocol; next it becomes a graph kernel
+  on this runtime.
 - **Scheduler policy as refinement.** Today a step's policy (coarsest first,
   owners first, then steal) is fixed. With the scheduler a Value, a better
   policy can be a better refinement of it, chosen by gain/cost like

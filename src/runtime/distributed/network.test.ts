@@ -23,7 +23,7 @@ function netPort<S, R>(kernel: GrainKernel<S, R>, net: Net): WorkerPort<S, R> & 
   let handler: ((m: FromWorker<R>) => void) | null = null;
   inner.onMessage((m) => wire.push(m));
   return {
-    post: (m: ToWorker<S>) => inner.post(m),
+    post: (m: ToWorker<S, R>) => inner.post(m),
     onMessage: (h) => (handler = h),
     terminate: () => inner.terminate(), // what is already on the wire still arrives
     beat: () => inner.beat(),
