@@ -210,13 +210,21 @@ it reads.
 
 ## Open questions (not decided here)
 
-- **Moving GFL's tensor supervisor here.** `src/tensor/vm.ts` in GFL does
-  dataflow over tensors with its own protocol; next it becomes a graph kernel
-  on this runtime.
 - **Scheduler policy as refinement.** Today a step's policy (coarsest first,
   owners first, then steal) is fixed. With the scheduler a Value, a better
   policy can be a better refinement of it, chosen by gain/cost like
   `CompositeValue` chooses which child to refine.
+
+## Who uses it
+
+GFL runs three kinds of grains on this runtime, all through the same
+`Supervisor`: picture tiles in levels (the anytime VM), tensor slices as a
+dataflow graph (GFL's tensor VM, moved here on 2026-12-30 with the same
+speed as its own supervisor), and since 2026-12-30 whole game-depth
+measurements as a graph with no edges (`gfl rules depth a.gfl b.gfl ...
+--workers N`). The last one has grains of ten seconds or more that block
+their thread, so it sets a long `deadAfterMs`; a runtime where a worker
+could beat its heart while it computes would not need that.
 
 ## What it is not yet
 
