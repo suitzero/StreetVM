@@ -195,6 +195,19 @@ it reads.
   chain: 5 steps for 4 ranks), so ranks run back to back with no barrier
   beyond the inputs themselves.
 
+- **First real use (GFL's tensor programs) found two slow spots.** Inputs
+  waited in the worker's queue for a timer turn each (about 1 ms), so a grain
+  reading 30 grains waited 30 ms: 3 workers took 947 ms on GFL's tiny language
+  model against 330 ms for GFL's own supervisor. Inputs now take effect on
+  arrival (an input that replaces a redone result may overtake a queued grain
+  that read the old one; that attempt was already taken back). And an option
+  passed as `undefined` replaced its default, so GFL forwarding its own
+  optional settings gave an unlimited window, a 1 ms heartbeat and no silence
+  limit; undefined now keeps the default. After both: 772, 448, 337 and 297 ms
+  on 1 to 4 workers, same as GFL's own (772, 438, 330, 286); a killed worker
+  costs 497 ms instead of 762, because hedging redoes its grains before the
+  400 ms silence limit.
+
 ## Open questions (not decided here)
 
 - **Moving GFL's tensor supervisor here.** `src/tensor/vm.ts` in GFL does

@@ -93,7 +93,11 @@ export function serveWorker<S, R>(
   };
   listen((msg) => {
     if (msg.type === 'program' && beat === null) beat = setInterval(() => post({ type: 'beat' }), msg.heartbeatMs);
-    if (msg.type === 'fault') {
+    // Faults and inputs take effect at once instead of waiting for a turn of
+    // their own behind queued grains (each turn is a timer tick, about 1 ms).
+    // An input that replaces a redone result can overtake a queued grain that
+    // read the old one; the supervisor has already taken that attempt back.
+    if (msg.type === 'fault' || msg.type === 'input') {
       execute(msg);
       return;
     }

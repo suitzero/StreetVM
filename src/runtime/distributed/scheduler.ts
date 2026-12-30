@@ -181,6 +181,7 @@ export class SchedulerCore<S, R> {
   private readonly grains = new Map<Path, GrainState>();
   private readonly best = new Map<Path, R>();
   private readonly suspect = new Set<Path>();
+
   private readonly ready: Path[][] = [];
   private readonly levelLeft: number[] = [];
   private readonly attempts = new Map<number, { path: Path; worker: number; start: number }>();
@@ -200,7 +201,8 @@ export class SchedulerCore<S, R> {
       arity: 4, firstLevel: 0, window: 2, placementDigits: 2, heartbeatMs: 50, deadAfterMs: 400, startupMs: 10_000,
       restart: true, restartDelayMs: 50, maxRestarts: 8, hedge: true, hedgeFactor: 4, hedgeMinMs: 60,
       now: () => performance.now(), random: Math.random,
-      ...options,
+      // An option passed as undefined keeps its default (callers forward their own optional settings).
+      ...Object.fromEntries(Object.entries(options).filter(([, v]) => v !== undefined)),
     } as Settings<S, R>;
     this.arity = this.o.arity;
     this.data = options.graph !== undefined;
@@ -605,10 +607,10 @@ export class SchedulerCore<S, R> {
   }
 
   private hedge(now: number): void {
-    const sorted = [...this.turnaround].sort((a, b) => a - b);
-    const limit = Math.max(this.o.hedgeMinMs, this.o.hedgeFactor * sorted[sorted.length >> 1]);
     const idle = [...this.workers.values()].filter((w) => w.state === 'ready' && w.inflight.size === 0);
     if (idle.length === 0) return;
+    const sorted = [...this.turnaround].sort((a, b) => a - b);
+    const limit = Math.max(this.o.hedgeMinMs, this.o.hedgeFactor * sorted[sorted.length >> 1]);
     for (const [, attempt] of this.attempts) {
       if (idle.length === 0) break;
       if (now - attempt.start < limit) continue;
