@@ -129,3 +129,16 @@ describe('Scheduler = Value', () => {
   });
 });
 
+
+describe('scheduler options', () => {
+  it('an option passed as undefined keeps its default', () => {
+    const v = SchedulerValue.start<DiscSpec, Uint8Array>({
+      spec: DISC, levels: DISC.levels, workers: 1, spawn: () => syncPort(discKernel),
+      window: undefined, deadAfterMs: undefined, heartbeatMs: undefined, restart: undefined,
+    });
+    expect(v.core.o.window).toBe(2);
+    expect(v.core.o.deadAfterMs).toBe(400);
+    expect(v.core.o.heartbeatMs).toBe(50);
+    expect(v.core.o.restart).toBe(true);
+  });
+});
