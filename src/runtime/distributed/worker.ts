@@ -12,6 +12,7 @@ const clock = (): number => performance.now();
 export function createExecutor<S, R>(
   kernel: GrainKernel<S, R>,
   now: () => number = clock,
+  beat?: () => void,
 ): (msg: ToWorker<S, R>) => FromWorker<R> | null {
   let grain: GrainFn<R> | null = null;
   // Results of other grains this worker was sent as inputs.
@@ -47,10 +48,10 @@ export function createExecutor<S, R>(
     if (!grain) return { type: 'error', id: msg.id, message: 'No program yet' };
     const start = now();
     try {
-      let result = grain(msg.path, input);
+      let result = grain(msg.path, input, beat);
       if (fault.mode === 'slow') {
         // A slow machine: redo the same work, so the delay is real CPU time.
-        for (let k = 1; k < fault.amount; k++) result = grain(msg.path, input);
+        for (let k = 1; k < fault.amount; k++) result = grain(msg.path, input, beat);
       }
       if (fault.mode === 'lie') {
         if (!kernel.corrupt) throw new Error('This kernel cannot lie');
@@ -66,16 +67,21 @@ export function createExecutor<S, R>(
 /**
  * Answers supervisor messages and, once it has a program, sends a heartbeat
  * every `heartbeatMs`. Grains run one per task, so the heartbeat timer gets a
- * turn between them; a single grain must still take less than the
- * supervisor's `deadAfterMs`, or the worker looks dead (a timeout failure
- * detector cannot tell slow from dead).
+ * turn between them. A grain that runs longer than the supervisor's
+ * `deadAfterMs` must call the `beat` it is given now and then, or the worker
+ * looks dead (a timeout failure detector cannot tell slow from dead).
  */
 export function serveWorker<S, R>(
   kernel: GrainKernel<S, R>,
   post: (msg: FromWorker<R>, transfer?: ArrayBuffer[]) => void,
   listen: (handler: (msg: ToWorker<S, R>) => void) => void,
+  now: () => number = clock,
 ): () => void {
-  const execute = createExecutor(kernel);
+  let heartbeatMs = 0, last = -Infinity;
+  const send = () => { last = now(); post({ type: 'beat' }); };
+  // a heartbeat from inside a grain, when one is due
+  const pulse = () => { if (heartbeatMs > 0 && now() - last >= heartbeatMs) send(); };
+  const execute = createExecutor(kernel, now, pulse);
   let beat: ReturnType<typeof setInterval> | null = null;
   const queue: ToWorker<S, R>[] = [];
   let scheduled = false;
@@ -92,7 +98,10 @@ export function serveWorker<S, R>(
     }
   };
   listen((msg) => {
-    if (msg.type === 'program' && beat === null) beat = setInterval(() => post({ type: 'beat' }), msg.heartbeatMs);
+    if (msg.type === 'program' && beat === null) {
+      heartbeatMs = msg.heartbeatMs;
+      beat = setInterval(send, msg.heartbeatMs);
+    }
     // Faults and inputs take effect at once instead of waiting for a turn of
     // their own behind queued grains (each turn is a timer tick, about 1 ms).
     // An input that replaces a redone result can overtake a queued grain that

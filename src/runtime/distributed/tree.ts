@@ -29,9 +29,13 @@ export type Path = string;
 /**
  * A program's grains: a pure function from path to result. Grains of a
  * dataflow graph (`graph.ts`) also get `input`, which returns the result of a
- * grain they read; tree grains ignore it.
+ * grain they read; tree grains ignore it. A long grain may call `beat`
+ * as often as it likes: on a worker it sends a heartbeat when one is due, so
+ * a grain that runs longer than the supervisor's `deadAfterMs` does not make
+ * its worker look dead (a grain blocks its thread, and with it the heartbeat
+ * timer). Calls between heartbeats cost one clock read.
  */
-export type GrainFn<R> = (path: Path, input?: (dep: Path) => R) => R;
+export type GrainFn<R> = (path: Path, input?: (dep: Path) => R, beat?: () => void) => R;
 
 /**
  * How workers compute grains. `load` runs on every worker (and wherever a

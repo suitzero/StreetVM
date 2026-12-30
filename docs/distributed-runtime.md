@@ -222,9 +222,12 @@ GFL runs three kinds of grains on this runtime, all through the same
 dataflow graph (GFL's tensor VM, moved here on 2026-12-30 with the same
 speed as its own supervisor), and since 2026-12-30 whole game-depth
 measurements as a graph with no edges (`gfl rules depth a.gfl b.gfl ...
---workers N`). The last one has grains of ten seconds or more that block
-their thread, so it sets a long `deadAfterMs`; a runtime where a worker
-could beat its heart while it computes would not need that.
+--workers N`). The first and last both met the same limit: a grain blocks
+its thread, and with it the heartbeat timer, so a grain had to finish
+within `deadAfterMs`. Grains now get a third argument, `beat`, which a long
+grain calls as often as it likes; it sends a heartbeat when one is due and
+otherwise costs a clock read. The depth batch's grains run ten seconds and
+more under a two-second `deadAfterMs`.
 
 ## What it is not yet
 
