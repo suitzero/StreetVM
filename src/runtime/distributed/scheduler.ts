@@ -60,6 +60,13 @@ export interface SchedulerOptions<S, R> {
   placementDigits?: number;
   heartbeatMs?: number;
   deadAfterMs?: number;
+  /**
+   * A worker silent for `deadAfterMs` is first only suspected: it gets no new grains and its running
+   * grains are sent to other workers, but it keeps running, so a slow worker (a long garbage
+   * collection, an overloaded machine) that speaks again is back without losing what it holds.
+   * Silent for `fenceAfterMs` it is declared dead. The default, `deadAfterMs`, fences at once.
+   */
+  fenceAfterMs?: number;
   startupMs?: number;
   restart?: boolean;
   restartDelayMs?: number;
@@ -92,6 +99,9 @@ export interface SchedulerStats {
   deaths: { worker: number; reason: DeathReason; at: number; reissued: number; redone: number }[];
   restarts: number;
   hedges: number;
+  /** Workers suspected after `deadAfterMs` of silence, and those that spoke again before `fenceAfterMs`. */
+  suspected: number;
+  recovered: number;
   /** Results that went through `check`. */
   checks: number;
   /** Results sent to workers as inputs (dataflow graphs). */
@@ -110,6 +120,8 @@ export type SchedulerEvent<R> =
   | { kind: 'rejected'; worker: number; path: Path; at: number }
   | { kind: 'dead'; worker: number; reason: DeathReason; reissued: number; redone: number; at: number }
   | { kind: 'hedge'; path: Path; from: number; to: number; at: number }
+  | { kind: 'suspect'; worker: number; resent: number; at: number }
+  | { kind: 'recovered'; worker: number; silentMs: number; at: number }
   | { kind: 'done'; stats: SchedulerStats; at: number }
   | { kind: 'stalled'; at: number };
 
@@ -129,7 +141,7 @@ export interface SchedulerView<R> {
 interface WorkerState<S, R> {
   id: number;
   port: WorkerPort<S, R>;
-  state: 'starting' | 'ready' | 'dead';
+  state: 'starting' | 'ready' | 'suspect' | 'dead';
   spawnedAt: number;
   lastSeen: number;
   inflight: Set<number>;
@@ -204,6 +216,7 @@ export class SchedulerCore<S, R> {
       // An option passed as undefined keeps its default (callers forward their own optional settings).
       ...Object.fromEntries(Object.entries(options).filter(([, v]) => v !== undefined)),
     } as Settings<S, R>;
+    this.o.fenceAfterMs = Math.max(this.o.deadAfterMs, options.fenceAfterMs ?? this.o.deadAfterMs);
     this.arity = this.o.arity;
     this.data = options.graph !== undefined;
     const graph = options.graph;
@@ -227,7 +240,7 @@ export class SchedulerCore<S, R> {
     for (let l = 0; l < this.levels; l++) this.ready.push([]);
     this.stats = {
       ok: false, grains: this.grains.size, levels: this.levels, levelAt: [], doneAt: NaN, steps: 0, attempts: 0, wasted: 0,
-      local: 0, rejected: 0, deaths: [], restarts: 0, hedges: 0, checks: 0, inputsSent: 0, downstream: 0, perWorker: {},
+      local: 0, rejected: 0, deaths: [], restarts: 0, hedges: 0, suspected: 0, recovered: 0, checks: 0, inputsSent: 0, downstream: 0, perWorker: {},
     };
   }
 
@@ -280,7 +293,7 @@ export class SchedulerCore<S, R> {
     return [...this.workers.values()].filter((w) => w.state !== 'dead').map((w) => w.id);
   }
 
-  workerStates(): { id: number; state: 'starting' | 'ready' | 'dead'; inflight: number; done: number }[] {
+  workerStates(): { id: number; state: 'starting' | 'ready' | 'suspect' | 'dead'; inflight: number; done: number }[] {
     return [...this.workers.values()].map((w) => ({
       id: w.id, state: w.state, inflight: w.inflight.size, done: this.stats.perWorker[w.id] ?? 0,
     }));
@@ -328,7 +341,8 @@ export class SchedulerCore<S, R> {
       if (!this.finished) {
         for (const worker of this.workers.values()) {
           if (worker.state === 'starting' && now - worker.spawnedAt > this.o.startupMs) this.declareDead(worker, 'startup');
-          else if (worker.state === 'ready' && now - worker.lastSeen > this.o.deadAfterMs) this.declareDead(worker, 'silent');
+          else if (worker.state !== 'starting' && worker.state !== 'dead' && now - worker.lastSeen > this.o.fenceAfterMs) this.declareDead(worker, 'silent');
+          else if (worker.state === 'ready' && now - worker.lastSeen > this.o.deadAfterMs) this.suspectWorker(worker);
         }
       }
       if (!this.finished && this.o.hedge && this.turnaround.length >= 8) this.hedge(now);
@@ -382,6 +396,11 @@ export class SchedulerCore<S, R> {
   private onMessage(id: number, msg: FromWorker<R>, at: number): void {
     const worker = this.workers.get(id);
     if (!worker || worker.state === 'dead' || this.finished) return; // fenced
+    if (worker.state === 'suspect') {
+      worker.state = 'ready';
+      this.stats.recovered++;
+      this.emit({ kind: 'recovered', worker: id, silentMs: Math.round(at - worker.lastSeen), at: this.elapsed() });
+    }
     worker.lastSeen = Math.max(worker.lastSeen, at);
     if (msg.type === 'ready') {
       worker.state = 'ready';
@@ -510,6 +529,23 @@ export class SchedulerCore<S, R> {
       }
     }
     worker.port.post({ type: 'grain', id, path });
+  }
+
+  /** Silent for `deadAfterMs`: no new grains, and its running grains go to other workers too (first answer wins). */
+  private suspectWorker(worker: WorkerState<S, R>): void {
+    worker.state = 'suspect';
+    this.stats.suspected++;
+    let resent = 0;
+    for (const id of worker.inflight) {
+      const attempt = this.attempts.get(id);
+      if (!attempt) continue;
+      const grain = this.grains.get(attempt.path)!;
+      if (grain.state === 'done' || grain.running.size > 1) continue;
+      const target = [...this.workers.values()].filter((w) => w.state === 'ready' && w.inflight.size < this.o.window).sort((a, b) => a.inflight.size - b.inflight.size)[0];
+      if (target) { this.send(target, attempt.path); resent++; }
+      else { this.requeue(grain); resent++; }
+    }
+    this.emit({ kind: 'suspect', worker: worker.id, resent, at: this.elapsed() });
   }
 
   private declareDead(worker: WorkerState<S, R>, reason: DeathReason): void {

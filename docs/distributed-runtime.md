@@ -208,6 +208,12 @@ it reads.
   costs 497 ms instead of 762, because hedging redoes its grains before the
   400 ms silence limit.
 
+## Suspect before dead (2026-12-30)
+
+GFL's depth batch lost one to six workers per run on its largest game (148,000 positions, 768 moves): a garbage collection or a heavy step kept a worker quiet past `deadAfterMs`, and the supervisor killed it, though it was busy, not dead. Killing a slow worker is expensive there, because the worker holds the explored game for that game's other grains, and its replacement explores it again.
+
+A worker silent for `deadAfterMs` is now first **suspected**: it gets no new grains, and its running grains are sent to other workers (first answer wins, as with hedging), but it keeps running. If it speaks again it is back (`recovered`), with whatever it holds. Only when it stays silent for `fenceAfterMs` is it declared dead, fenced and replaced. The default `fenceAfterMs` equals `deadAfterMs`, the old behaviour; a caller whose workers keep state worth keeping sets it higher. Stats count `suspected` and `recovered`, and events say `suspect` and `recovered`. Tests: a worker whose messages are held back for a while is suspected and comes back with no death and the same pictures bit for bit; a crashed worker is still suspected, fenced after `fenceAfterMs` and replaced.
+
 ## Open questions (not decided here)
 
 - **Scheduler policy as refinement.** Today a step's policy (coarsest first,
@@ -234,6 +240,6 @@ more under a two-second `deadAfterMs`.
 Same limits as the GFL prototype: workers are threads (or functions in
 tests), not machines; the supervisor is a single point of failure; the
 failure detector cannot tell slow from dead (a grain that calls `beat`
-helps it). Placement buys caching only where a kernel keeps something
+helps it, and `fenceAfterMs` keeps a slow worker alive while its grains run elsewhere). Placement buys caching only where a kernel keeps something
 between grains: GFL's depth batch keys a game's grains to one worker, which
 explores the game once for all of them (190 s to 144 s for fifteen designs).

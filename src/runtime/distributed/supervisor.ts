@@ -99,7 +99,7 @@ export class Supervisor<S, R> {
     return this.core.liveWorkers();
   }
 
-  workerStates(): { id: number; state: 'starting' | 'ready' | 'dead'; inflight: number; done: number }[] {
+  workerStates(): { id: number; state: 'starting' | 'ready' | 'suspect' | 'dead'; inflight: number; done: number }[] {
     return this.core.workerStates();
   }
 
