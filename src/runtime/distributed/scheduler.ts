@@ -501,11 +501,18 @@ export class SchedulerCore<S, R> {
   /** A grain from the coarsest level that has ready grains. */
   private pick(worker: number, live: number[], steal: boolean): Path | null {
     for (const queue of this.ready) {
+      // A grain put back while a copy still ran (a suspected worker's) may have finished since: drop it,
+      // or sending it again would mark a done grain running and count it done twice.
+      const stale = (i: number) => this.grains.get(queue[i])!.state !== 'ready';
+      while (queue.length && stale(0)) queue.shift();
       if (queue.length === 0) continue;
-      const scan = Math.min(queue.length, 256);
+      let scan = Math.min(queue.length, 256);
       for (let i = 0; i < scan; i++) {
+        if (stale(i)) { queue.splice(i--, 1); scan = Math.min(queue.length, scan); continue; }
         if (this.owner(queue[i], live) === worker) return queue.splice(i, 1)[0];
       }
+      while (queue.length && stale(0)) queue.shift();
+      if (queue.length === 0) continue;
       return steal ? queue.shift()! : null;
     }
     return null;

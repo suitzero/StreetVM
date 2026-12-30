@@ -275,6 +275,19 @@ describe('suspect before dead (fenceAfterMs)', () => {
     sameResults(s.accepted(), reference(discGrain, DISC.levels));
   });
 
+  it('does not count a grain twice when the suspected worker finishes it after it was put back', async () => {
+    // one worker: nobody can take its grains, so they go back to the queue, and it then finishes them itself
+    const s = new Supervisor<DiscSpec, Uint8Array>({
+      spec: DISC, levels: DISC.levels, workers: 1, spawn: () => pausingPort(60),
+      check: discCheck(DISC, 2), heartbeatMs: 5, deadAfterMs: 25, fenceAfterMs: 5000, hedge: false,
+    });
+    const stats = await s.run();
+    expect(stats.ok).toBe(true);
+    expect(stats.suspected).toBeGreaterThanOrEqual(1);
+    expect(s.accepted().size).toBe(stats.grains);
+    sameResults(s.accepted(), reference(discGrain, DISC.levels));
+  });
+
   it('still fences a worker that never speaks again, and replaces it', async () => {
     let crashed = -1;
     const { done } = startDisc({ workers: 1, deadAfterMs: 100, fenceAfterMs: 300 }, (e, sup) => {
