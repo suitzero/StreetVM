@@ -233,4 +233,7 @@ more under a two-second `deadAfterMs`.
 
 Same limits as the GFL prototype: workers are threads (or functions in
 tests), not machines; the supervisor is a single point of failure; the
-failure detector cannot tell slow from dead; placement buys no caching yet.
+failure detector cannot tell slow from dead (a grain that calls `beat`
+helps it). Placement buys caching only where a kernel keeps something
+between grains: GFL's depth batch keys a game's grains to one worker, which
+explores the game once for all of them (190 s to 144 s for fifteen designs).
