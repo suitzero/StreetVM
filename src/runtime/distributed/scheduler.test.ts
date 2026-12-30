@@ -4,7 +4,7 @@ import { run } from '../run.js';
 import { GrainTreeValue } from './tree.js';
 import { SchedulerValue, type SchedulerOptions } from './scheduler.js';
 import { syncPort } from './worker.js';
-import { discCheck, discKernel, discTile, type DiscSpec } from './fixtures.js';
+import { discCheck, discKernel, discTile, seeded, type DiscSpec } from './fixtures.js';
 
 const DISC: DiscSpec = { tile: 8, levels: 4 };
 const discGrain = (path: string) => discTile(DISC, path);
@@ -129,10 +129,3 @@ describe('Scheduler = Value', () => {
   });
 });
 
-function seeded(seed: number): () => number {
-  let s = seed >>> 0;
-  return () => {
-    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
-    return s / 2 ** 32;
-  };
-}

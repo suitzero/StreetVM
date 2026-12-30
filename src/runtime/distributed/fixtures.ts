@@ -96,3 +96,15 @@ export const areaKernel: GrainKernel<AreaSpec, number> = {
   load: () => areaGrain,
   corrupt: (result, share, random) => (random() < share ? result + 1 : result),
 };
+
+/** The area's health clause: one grain is 8 evaluations, so recompute it and compare exactly. */
+export const areaCheck = (path: Path, result: number): boolean => result === areaGrain(path);
+
+/** A small seeded random source for tests (linear congruential). */
+export function seeded(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 2 ** 32;
+  };
+}

@@ -126,6 +126,38 @@ in the final result. The guarantee is therefore: **exact if there was no liar,
 or once the liar is caught** (then everything it delivered is redone). More
 checks per grain shorten the window; only checking every value closes it.
 
+## A bad network (checked 2026-12-30)
+
+The candidate from 2026-12-29 was to merge REFINE results as a join
+(commutative, associative, idempotent, as in CRDTs), so late, reordered or
+repeated worker results always end in the same answer. The rule for adding
+anything is that a workload must need it, so first the runtime was put behind
+a bad network (`network.test.ts`): replies held back at random (up to 80% per
+step, so some arrive dozens of steps late), delivered in shuffled order,
+delivered twice (up to half of them), and still delivered after the worker
+that sent them was stopped. Two kernels (the disc, pixels on a quadtree; the
+area, numbers on a binary tree), with liars and crashes mixed in, 80 random
+runs each.
+
+- **Nothing needed building.** Every run finished, quality never dropped, and
+  whenever the run was ok and any liar was caught, every grain was bit for bit
+  the one-machine result. The runtime already is the join the candidate asked
+  for, for this kind of grain: a grain's result is a pure function of its
+  path, so all copies are equal; the first accepted copy wins and later ones
+  are dropped (idempotent); grains are independent, so order and grouping
+  cannot matter; and a fenced worker's late replies are dropped at the door.
+- **What a slow network costs is time, not answers.** With three workers and
+  a 100 ms silence limit, holding each reply back with probability 0.3, 0.6,
+  0.8 and 0.9 per step took the disc from 18 steps to 25, 44, 89 and 173 (the
+  area from 25 to 36, 62, 123, 247), with the same 85 (127) grain sends and no
+  worker wrongly declared dead in 20 runs per row: heartbeats held back pile
+  up and some always get through.
+- **When the join would be needed:** grains whose copies can differ and still
+  both be right — a kernel seeded per worker instead of per path, or a grain
+  that sends progressively better partial results. Then "first copy wins"
+  stops being a merge, and summing partial results double counts a repeated
+  message. Kept as the candidate, with that as the trigger.
+
 ## Open questions (not decided here)
 
 - **Dependencies beyond the tree.** A grain waits only for its parent. Model

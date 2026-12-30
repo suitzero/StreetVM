@@ -5,7 +5,7 @@ import { GrainTreeValue, allPaths, children, parent, rendezvous } from './tree.j
 import { Supervisor, type SupervisorEvent, type SupervisorOptions } from './supervisor.js';
 import { localPort } from './worker.js';
 import type { WorkerPort } from './protocol.js';
-import { areaGrain, areaKernel, discCheck, discKernel, discTile, type AreaSpec, type DiscSpec } from './fixtures.js';
+import { areaGrain, areaKernel, discCheck, discKernel, discTile, seeded, type AreaSpec, type DiscSpec } from './fixtures.js';
 
 const DISC: DiscSpec = { tile: 8, levels: 4 }; // 64 px, 85 grains
 const discGrain = (path: string) => discTile(DISC, path);
@@ -227,13 +227,6 @@ function equal(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
-function seeded(seed: number): () => number {
-  let s = seed >>> 0;
-  return () => {
-    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
-    return s / 2 ** 32;
-  };
-}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
