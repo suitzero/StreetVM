@@ -238,3 +238,53 @@ function delayedPort<S, R>(port: WorkerPort<S, R>, ms: number): WorkerPort<S, R>
     terminate: () => port.terminate(),
   };
 }
+
+describe('suspect before dead (fenceAfterMs)', () => {
+  /** A worker whose messages are held back for `ms` after its first grain: a long pause, not a crash. */
+  function pausingPort(ms: number) {
+    const inner = localPort(discKernel);
+    let held: ((msg: never) => void) | null = null;
+    let pausedUntil = -1;
+    const queue: unknown[] = [];
+    inner.onMessage((msg) => {
+      if (pausedUntil < 0 && (msg as { type: string }).type === 'done') {
+        pausedUntil = Date.now() + ms;
+        setTimeout(() => { for (const m of queue.splice(0)) held?.(m as never); }, ms);
+      }
+      if (Date.now() < pausedUntil) queue.push(msg);
+      else held?.(msg as never);
+    });
+    return { ...inner, onMessage: (h: (msg: never) => void) => { held = h; } } as typeof inner;
+  }
+
+  it('takes back a worker that was only slow, without killing it, bit for bit', async () => {
+    let n = 0;
+    const s = new Supervisor<DiscSpec, Uint8Array>({
+      spec: DISC, levels: DISC.levels, workers: 3, spawn: () => (n++ === 0 ? pausingPort(60) : localPort(discKernel)),
+      check: discCheck(DISC, 2), heartbeatMs: 5, deadAfterMs: 25, fenceAfterMs: 5000, hedge: false,
+    });
+    const events: string[] = [];
+    // every grain done four times, so the run outlasts the pause
+    s.on((e) => { events.push(e.kind); if (e.kind === 'ready') s.setFault(e.worker, 'slow', 4); });
+    const stats = await s.run();
+    expect(stats.ok).toBe(true);
+    expect(stats.deaths).toEqual([]);
+    expect(stats.suspected).toBeGreaterThanOrEqual(1);
+    expect(stats.recovered).toBeGreaterThanOrEqual(1);
+    expect(events).toContain('suspect');
+    sameResults(s.accepted(), reference(discGrain, DISC.levels));
+  });
+
+  it('still fences a worker that never speaks again, and replaces it', async () => {
+    let crashed = -1;
+    const { done } = startDisc({ workers: 1, deadAfterMs: 100, fenceAfterMs: 300 }, (e, sup) => {
+      if (e.kind === 'level' && e.level === 1 && crashed < 0) { crashed = sup.liveWorkers()[0]; sup.crash(crashed); }
+    });
+    const stats = await done;
+    expect(stats.ok).toBe(true);
+    expect(stats.deaths.map((d) => [d.worker, d.reason])).toEqual([[crashed, 'silent']]);
+    expect(stats.suspected).toBe(1);
+    expect(stats.recovered).toBe(0);
+    expect(stats.restarts).toBe(1);
+  });
+});
