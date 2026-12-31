@@ -192,3 +192,33 @@ describe('grain graphs', () => {
     expect(() => run(new GrainGraphValue(fn, g), Infinity)).toThrow(/does not read/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 2026-12-31: a wide fan-in. One grain reads 12,000 leaves. Each step used to copy every result
+// and each finished leaf rescanned all 12,000 inputs of the sum, so this took minutes; now it is
+// linear in the grains.
+
+describe('wide fan-in', () => {
+  const N = 12000;
+  const graph: GrainGraph = { paths: ['s', ...Array.from({ length: N }, (_, i) => `l${i}`)], reads: (p) => (p === 's' ? Array.from({ length: N }, (_, i) => `l${i}`) : []), place: (p) => p };
+  const fn: GrainFn<number> = (p, input) => (p === 's' ? Array.from({ length: N }, (_, i) => input!(`l${i}`)).reduce((a, b) => a + b, 0) : Number(p.slice(1)) % 7);
+  const kernel: GrainKernel<null, number> = { load: () => fn, corrupt: (r) => r };
+  it('one grain reading 12,000 others finishes in seconds, with the right sum', async () => {
+    const t0 = Date.now();
+    const sup = new Supervisor<null, number>({ spec: null, graph, workers: 2, spawn: () => localPort(kernel), tickMs: 5 });
+    // a moment of the run keeps the results it had, though its view is only built when asked for
+    let early: ReturnType<typeof sup.scheduler> | null = null;
+    let seen = 0;
+    sup.on((e) => { if (e.kind === 'grain' && ++seen === 100) early = sup.scheduler(); });
+    const stats = await sup.run();
+    const earlyResults = early!.current().results;
+    expect(earlyResults.size).toBeGreaterThan(0);
+    expect(earlyResults.size).toBeLessThan(100);
+    expect(sup.scheduler().current().results.size).toBe(N + 1);
+    expect(stats.ok).toBe(true);
+    let want = 0;
+    for (let i = 0; i < N; i++) want += i % 7;
+    expect(sup.accepted().get('s')).toBe(want);
+    expect(Date.now() - t0).toBeLessThan(30_000); // minutes before; about 7 s now
+  }, 60_000);
+});

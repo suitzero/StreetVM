@@ -159,6 +159,12 @@ interface GrainState {
   reads: readonly Path[];
   /** Grains waiting for this one. */
   dependents: Path[];
+  /**
+   * Entries of `reads` whose grain is not done. Kept up to date as grains finish and are taken back, so a
+   * grain that reads thousands of others is not rescanned each time one of them finishes (2026-12-31: a
+   * sum reading 6,000 one-element grains made a run quadratic, 24,000 grains taking minutes).
+   */
+  missing: number;
   /** Bumped whenever a new result is accepted, so workers holding an old copy get the new one. */
   version: number;
   /** Worker whose result was accepted. */
@@ -193,6 +199,12 @@ export class SchedulerCore<S, R> {
   private readonly grains = new Map<Path, GrainState>();
   private readonly best = new Map<Path, R>();
   private readonly suspect = new Set<Path>();
+  /**
+   * Every change to `best` and `suspect`, in order: a result accepted (it is no longer suspect), or a result
+   * marked suspect. A moment of the run (a `SchedulerValue`) remembers how long this was and rebuilds its view
+   * only when asked (2026-12-31: copying every result at every step made a run quadratic in its grains).
+   */
+  readonly journal: { path: Path; result?: R; suspect: boolean }[] = [];
 
   private readonly ready: Path[][] = [];
   private readonly levelLeft: number[] = [];
@@ -245,7 +257,7 @@ export class SchedulerCore<S, R> {
   }
 
   private addGrain(path: Path, rank: number, reads: readonly Path[]): void {
-    this.grains.set(path, { path, state: 'blocked', running: new Set(), rank, reads, dependents: [], version: 0 });
+    this.grains.set(path, { path, state: 'blocked', running: new Set(), rank, reads, dependents: [], version: 0, missing: reads.length });
     this.levelLeft[rank] = (this.levelLeft[rank] ?? 0) + 1;
     this.rankSize[rank] = (this.rankSize[rank] ?? 0) + 1;
   }
@@ -273,6 +285,22 @@ export class SchedulerCore<S, R> {
       results: new Map(this.best), suspect: new Set(this.suspect), at: this.elapsed(),
       done: this.finished, ok: this.stats.ok,
     };
+  }
+
+  /** The view as it was when the journal had `length` entries, with that moment's time and state. */
+  viewAt(length: number, at: number, done: boolean, ok: boolean): SchedulerView<R> {
+    if (length === this.journal.length) return { ...this.view(), at, done, ok };
+    const results = new Map<Path, R>();
+    const suspect = new Set<Path>();
+    for (let i = 0; i < length; i++) {
+      const e = this.journal[i];
+      if (e.suspect) suspect.add(e.path);
+      else {
+        results.set(e.path, e.result as R);
+        suspect.delete(e.path);
+      }
+    }
+    return { results, suspect, at, done, ok };
   }
 
   /** Trusted results only: suspect grains left out. */
@@ -381,14 +409,21 @@ export class SchedulerCore<S, R> {
   }
 
   private inputsDone(grain: GrainState): boolean {
-    return grain.reads.every((dep) => this.grains.get(dep)!.state === 'done');
+    return grain.missing === 0;
+  }
+
+  /** A grain enters or leaves 'done': every grain that reads it has one input more, or less, missing. */
+  private doneChanged(grain: GrainState, done: boolean): void {
+    for (const next of grain.dependents) this.grains.get(next)!.missing += done ? -1 : 1;
   }
 
   /** What a grain function or check sees as its inputs: trusted results of the grains it reads. */
   private inputOf(path: Path): (dep: Path) => R {
     const reads = this.grains.get(path)!.reads;
+    let known: Set<Path> | null = null; // built on first use: a check may read every one of thousands of inputs
     return (dep) => {
-      if (!reads.includes(dep)) throw new Error(`Grain ${JSON.stringify(path)} does not read ${JSON.stringify(dep)}`);
+      known ??= new Set(reads);
+      if (!known.has(dep)) throw new Error(`Grain ${JSON.stringify(path)} does not read ${JSON.stringify(dep)}`);
       return this.best.get(dep)!;
     };
   }
@@ -440,11 +475,13 @@ export class SchedulerCore<S, R> {
     if (local) this.stats.local++;
     this.stats.perWorker[worker.id] = (this.stats.perWorker[worker.id] ?? 0) + 1;
     grain.state = 'done';
+    this.doneChanged(grain, true);
     grain.version++;
     grain.by = worker.id;
     grain.local = local;
     this.best.set(attempt.path, msg.result);
     this.suspect.delete(attempt.path);
+    this.journal.push({ path: attempt.path, result: msg.result, suspect: false });
     this.doneCount++;
     this.emit({ kind: 'grain', path: attempt.path, result: msg.result, worker: worker.id, ms: msg.ms, at: this.elapsed(), local });
     const level = grain.rank;
@@ -473,9 +510,22 @@ export class SchedulerCore<S, R> {
   }
 
   private owner(path: Path, live: number[]): number {
-    const key = this.o.graph ? (this.o.graph.place?.(path) ?? path) : placementKey(path, this.o.placementDigits);
-    return rendezvous(key, live);
+    // The owner only changes when the live workers do; pick asks it for up to 256 grains each time.
+    const liveKey = live.join(',');
+    if (liveKey !== this.ownerLive) {
+      this.ownerLive = liveKey;
+      this.owners.clear();
+    }
+    let o = this.owners.get(path);
+    if (o === undefined) {
+      const key = this.o.graph ? (this.o.graph.place?.(path) ?? path) : placementKey(path, this.o.placementDigits);
+      o = rendezvous(key, live);
+      this.owners.set(path, o);
+    }
+    return o;
   }
+  private ownerLive = '';
+  private readonly owners = new Map<Path, number>();
 
   private dispatch(): void {
     if (this.finished) return;
@@ -607,7 +657,9 @@ export class SchedulerCore<S, R> {
     grain.by = undefined;
     grain.local = undefined;
     grain.state = 'blocked';
+    this.doneChanged(grain, false);
     this.suspect.add(grain.path);
+    this.journal.push({ path: grain.path, suspect: true });
     this.doneCount--;
     this.levelLeft[grain.rank]++;
   }
@@ -682,7 +734,11 @@ export class SchedulerCore<S, R> {
 export class SchedulerValue<S, R> implements Value<SchedulerView<R>> {
   readonly core: SchedulerCore<S, R>;
   private readonly version: number;
-  private readonly snapshot: SchedulerView<R>;
+  private readonly journalLength: number;
+  private readonly at: number;
+  private readonly finished: boolean;
+  private readonly ok: boolean;
+  private view: SchedulerView<R> | null = null;
 
   /** A run that has not started: its first `refine()` starts the workers. */
   static start<S, R>(options: SchedulerOptions<S, R>): SchedulerValue<S, R> {
@@ -692,7 +748,16 @@ export class SchedulerValue<S, R> implements Value<SchedulerView<R>> {
   constructor(core: SchedulerCore<S, R>) {
     this.core = core;
     this.version = core.version;
-    this.snapshot = core.view();
+    this.journalLength = core.journal.length;
+    this.at = core.elapsed();
+    this.finished = core.done;
+    this.ok = core.stats.ok;
+  }
+
+  /** This moment's results, rebuilt from the core's journal the first time they are asked for. */
+  private get snapshot(): SchedulerView<R> {
+    this.view ??= this.core.viewAt(this.journalLength, this.at, this.finished, this.ok);
+    return this.view;
   }
 
   current(): SchedulerView<R> {
