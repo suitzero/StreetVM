@@ -167,6 +167,8 @@ interface GrainState {
   missing: number;
   /** Bumped whenever a new result is accepted, so workers holding an old copy get the new one. */
   version: number;
+  /** Set each time the grain is queued; an entry with another ticket is dead (2026-12-31). */
+  ticket: number;
   /** Worker whose result was accepted. */
   by?: number;
   /** Whether that worker was the grain's placement owner. */
@@ -206,7 +208,8 @@ export class SchedulerCore<S, R> {
    */
   readonly journal: { path: Path; result?: R; suspect: boolean }[] = [];
 
-  private readonly ready: Path[][] = [];
+  private readonly ready: ReadyQueue[] = [];
+  private tickets = 0;
   private readonly levelLeft: number[] = [];
   private readonly attempts = new Map<number, { path: Path; worker: number; start: number }>();
   private readonly turnaround: number[] = [];
@@ -249,7 +252,7 @@ export class SchedulerCore<S, R> {
       this.levelLeft[r] ??= 0;
     }
     for (const grain of this.grains.values()) for (const dep of grain.reads) this.grains.get(dep)!.dependents.push(grain.path);
-    for (let l = 0; l < this.levels; l++) this.ready.push([]);
+    for (let l = 0; l < this.levels; l++) this.ready.push(new ReadyQueue());
     this.stats = {
       ok: false, grains: this.grains.size, levels: this.levels, levelAt: [], doneAt: NaN, steps: 0, attempts: 0, wasted: 0,
       local: 0, rejected: 0, deaths: [], restarts: 0, hedges: 0, suspected: 0, recovered: 0, checks: 0, inputsSent: 0, downstream: 0, perWorker: {},
@@ -257,7 +260,7 @@ export class SchedulerCore<S, R> {
   }
 
   private addGrain(path: Path, rank: number, reads: readonly Path[]): void {
-    this.grains.set(path, { path, state: 'blocked', running: new Set(), rank, reads, dependents: [], version: 0, missing: reads.length });
+    this.grains.set(path, { path, state: 'blocked', running: new Set(), rank, reads, dependents: [], version: 0, ticket: 0, missing: reads.length });
     this.levelLeft[rank] = (this.levelLeft[rank] ?? 0) + 1;
     this.rankSize[rank] = (this.rankSize[rank] ?? 0) + 1;
   }
@@ -405,7 +408,8 @@ export class SchedulerCore<S, R> {
   private makeReady(path: Path): void {
     const grain = this.grains.get(path)!;
     grain.state = 'ready';
-    this.ready[grain.rank].push(path);
+    grain.ticket = ++this.tickets;
+    this.ready[grain.rank].push({ path, ticket: grain.ticket });
   }
 
   private inputsDone(grain: GrainState): boolean {
@@ -502,7 +506,8 @@ export class SchedulerCore<S, R> {
       return;
     }
     grain.state = 'ready';
-    this.ready[grain.rank].unshift(grain.path);
+    grain.ticket = ++this.tickets;
+    this.ready[grain.rank].unshift({ path: grain.path, ticket: grain.ticket });
   }
 
   private readyIds(): number[] {
@@ -511,10 +516,13 @@ export class SchedulerCore<S, R> {
 
   private owner(path: Path, live: number[]): number {
     // The owner only changes when the live workers do; pick asks it for up to 256 grains each time.
-    const liveKey = live.join(',');
-    if (liveKey !== this.ownerLive) {
-      this.ownerLive = liveKey;
-      this.owners.clear();
+    if (live !== this.ownerLiveList) {
+      this.ownerLiveList = live;
+      const liveKey = live.join(',');
+      if (liveKey !== this.ownerLive) {
+        this.ownerLive = liveKey;
+        this.owners.clear();
+      }
     }
     let o = this.owners.get(path);
     if (o === undefined) {
@@ -525,6 +533,7 @@ export class SchedulerCore<S, R> {
     return o;
   }
   private ownerLive = '';
+  private ownerLiveList: number[] | null = null;
   private readonly owners = new Map<Path, number>();
 
   private dispatch(): void {
@@ -533,14 +542,16 @@ export class SchedulerCore<S, R> {
     if (live.length === 0) return;
     // First every worker takes grains it owns, then idle workers steal.
     for (const steal of [false, true]) {
+      // Nothing is queued during a pass, so a worker that found none of its own grains will not find one later in it.
+      const empty = new Set<number>();
       let progress = true;
       while (progress) {
         progress = false;
         for (const id of live) {
           const worker = this.workers.get(id)!;
-          if (worker.state !== 'ready' || worker.inflight.size >= this.o.window) continue;
+          if (empty.has(id) || worker.state !== 'ready' || worker.inflight.size >= this.o.window) continue;
           const path = this.pick(id, live, steal);
-          if (path === null) continue;
+          if (path === null) { empty.add(id); continue; }
           this.send(worker, path);
           progress = true;
         }
@@ -550,20 +561,17 @@ export class SchedulerCore<S, R> {
 
   /** A grain from the coarsest level that has ready grains. */
   private pick(worker: number, live: number[], steal: boolean): Path | null {
+    // An entry is live while its grain is ready under the ticket it was queued with. A grain put back while a
+    // copy still ran (a suspected worker's) may have finished since, or been queued again: its old entry is dead,
+    // or sending it again would mark a done grain running and count it done twice.
+    const isLive = (e: QueueEntry | null): e is QueueEntry => {
+      if (!e) return false;
+      const g = this.grains.get(e.path)!;
+      return g.state === 'ready' && g.ticket === e.ticket;
+    };
     for (const queue of this.ready) {
-      // A grain put back while a copy still ran (a suspected worker's) may have finished since: drop it,
-      // or sending it again would mark a done grain running and count it done twice.
-      const stale = (i: number) => this.grains.get(queue[i])!.state !== 'ready';
-      while (queue.length && stale(0)) queue.shift();
-      if (queue.length === 0) continue;
-      let scan = Math.min(queue.length, 256);
-      for (let i = 0; i < scan; i++) {
-        if (stale(i)) { queue.splice(i--, 1); scan = Math.min(queue.length, scan); continue; }
-        if (this.owner(queue[i], live) === worker) return queue.splice(i, 1)[0];
-      }
-      while (queue.length && stale(0)) queue.shift();
-      if (queue.length === 0) continue;
-      return steal ? queue.shift()! : null;
+      const taken = queue.take(isLive, (path) => this.owner(path, live) === worker, steal);
+      if (taken !== undefined) return taken;
     }
     return null;
   }
@@ -684,8 +692,7 @@ export class SchedulerCore<S, R> {
         this.stats.downstream++;
         if (g.state === 'done') this.takeBack(g);
         else if (g.state === 'ready') {
-          const queue = this.ready[g.rank];
-          queue.splice(queue.indexOf(next), 1);
+          // its queue entry dies with the state change below
         } else {
           for (const id of g.running) {
             const attempt = this.attempts.get(id);
@@ -844,4 +851,63 @@ export function drive<S, R>(
       finish();
     },
   };
+}
+
+interface QueueEntry { path: Path; ticket: number }
+
+/**
+ * A level's ready grains, oldest first. Grains are taken from the middle (a worker takes the first grain it
+ * owns) without moving the rest: the slot is cleared, and the front moves past cleared and dead slots.
+ * 2026-12-31: an array spliced in the middle made a queue of 20,000 grains cost seconds.
+ */
+class ReadyQueue {
+  private items: (QueueEntry | null)[] = [];
+  private head = 0;
+
+  push(e: QueueEntry): void {
+    this.items.push(e);
+  }
+
+  /** At the front: a grain put back goes first. */
+  unshift(e: QueueEntry): void {
+    if (this.head > 0) this.items[--this.head] = e;
+    else this.items.unshift(e);
+  }
+
+  /**
+   * Among the first 256 live entries, the first that `mine` accepts; else, if `steal`, the first live one.
+   * undefined if nothing is taken (the queue may still hold grains for other workers).
+   */
+  take(isLive: (e: QueueEntry | null) => e is QueueEntry, mine: (path: Path) => boolean, steal: boolean): Path | undefined {
+    const items = this.items;
+    while (this.head < items.length && !isLive(items[this.head])) items[this.head++] = null;
+    if (this.head >= items.length) {
+      this.items = [];
+      this.head = 0;
+      return undefined;
+    }
+    let seen = 0;
+    for (let i = this.head; i < items.length && seen < 256; i++) {
+      const e = items[i];
+      if (!isLive(e)) { items[i] = null; continue; }
+      seen++;
+      if (mine(e.path)) {
+        items[i] = null;
+        this.compact();
+        return e.path;
+      }
+    }
+    if (!steal) return undefined;
+    const e = items[this.head]!;
+    items[this.head++] = null;
+    this.compact();
+    return e.path;
+  }
+
+  private compact(): void {
+    if (this.head > 1024 && this.head * 2 > this.items.length) {
+      this.items = this.items.slice(this.head);
+      this.head = 0;
+    }
+  }
 }
