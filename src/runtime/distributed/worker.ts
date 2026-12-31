@@ -85,7 +85,8 @@ export function serveWorker<S, R>(
   let beat: ReturnType<typeof setInterval> | null = null;
   // Yield between grains so heartbeats and faults get a turn, but without a timer: setTimeout(0) waits at
   // least a millisecond, which on GFL's tensor VM was most of a small grain's cost (1.2 ms of each).
-  const soon: (f: () => void) => void = typeof setImmediate === 'function' ? (f) => { setImmediate(f); } : (f) => { setTimeout(f, 0); };
+  const immediate = (globalThis as { setImmediate?: (f: () => void) => unknown }).setImmediate;
+  const soon: (f: () => void) => void = typeof immediate === 'function' ? (f) => { immediate(f); } : (f) => { setTimeout(f, 0); };
   const queue: ToWorker<S, R>[] = [];
   let scheduled = false;
   const runNext = () => {
