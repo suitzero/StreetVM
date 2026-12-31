@@ -218,6 +218,10 @@ A worker silent for `deadAfterMs` is now first **suspected**: it gets no new gra
 
 A worker runs its queued grains one at a time and yields between them, so heartbeats and faults get a turn. It yielded with `setTimeout(f, 0)`, which waits at least a millisecond. GFL's tensor VM found the cost: a loss over a million rows, split into 245 grains of 16 elements, took 360 ms on one worker against 40 ms on one thread, and the time fell to 74 ms when the same work came in 4 grains. The worker now yields with `setImmediate` where it exists (Node, Bun), which lets timers and messages run but does not wait. Same run: 360 ms to 68 ms on one worker; a 4,194,304-term sum on one worker 119 ms to 42 ms. Grains that take seconds, like GFL's depth batch, do not notice.
 
+## Linear in the grains (2026-12-31)
+
+A GFL tensor program with a tensor of 24,000 one-element grains and four sums that each read 6,000 of them took 145 seconds on four workers, against 1.1 seconds on one thread. Three things grew with the square of the grains. Every scheduling step built the new `SchedulerValue` with a copy of every result so far, so a moment of the run could be inspected later; the core now keeps a journal of accepted and suspect results, and a moment remembers only how long the journal was and rebuilds its view the first time someone asks. Every finished grain rescanned all the inputs of each grain that reads it; each grain now counts its inputs that are not done, kept up to date when a grain finishes or is taken back. And a check's input lookup searched the list of reads for every input it read; it uses a set. The rendezvous owner of a grain is also cached until the live workers change. The same program: 145 s to 1.8 s on four workers, 1.1 s on one. A test runs one grain that reads 12,000 others. What is left is `pick`, which removes a grain from the middle of a long queue.
+
 ## Open questions (not decided here)
 
 - **Scheduler policy as refinement.** Today a step's policy (coarsest first,
