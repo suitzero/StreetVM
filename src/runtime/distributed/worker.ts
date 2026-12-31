@@ -83,6 +83,10 @@ export function serveWorker<S, R>(
   const pulse = () => { if (heartbeatMs > 0 && now() - last >= heartbeatMs) send(); };
   const execute = createExecutor(kernel, now, pulse);
   let beat: ReturnType<typeof setInterval> | null = null;
+  // Yield between grains so heartbeats and faults get a turn, but without a timer: setTimeout(0) waits at
+  // least a millisecond, which on GFL's tensor VM was most of a small grain's cost (1.2 ms of each).
+  const immediate = (globalThis as { setImmediate?: (f: () => void) => unknown }).setImmediate;
+  const soon: (f: () => void) => void = typeof immediate === 'function' ? (f) => { immediate(f); } : (f) => { setTimeout(f, 0); };
   const queue: ToWorker<S, R>[] = [];
   let scheduled = false;
   const runNext = () => {
@@ -94,7 +98,7 @@ export function serveWorker<S, R>(
     else if (reply) post(reply);
     if (queue.length && !scheduled) {
       scheduled = true;
-      setTimeout(runNext, 0);
+      soon(runNext);
     }
   };
   listen((msg) => {
@@ -103,7 +107,7 @@ export function serveWorker<S, R>(
       beat = setInterval(send, msg.heartbeatMs);
     }
     // Faults and inputs take effect at once instead of waiting for a turn of
-    // their own behind queued grains (each turn is a timer tick, about 1 ms).
+    // their own behind queued grains.
     // An input that replaces a redone result can overtake a queued grain that
     // read the old one; the supervisor has already taken that attempt back.
     if (msg.type === 'fault' || msg.type === 'input') {
@@ -113,7 +117,7 @@ export function serveWorker<S, R>(
     queue.push(msg);
     if (!scheduled) {
       scheduled = true;
-      setTimeout(runNext, 0);
+      soon(runNext);
     }
   });
   return () => {
